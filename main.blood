@@ -1,0 +1,5 @@
+namespace artery
+
+pub fn main() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Artery R01 loopback prototype");
+}
