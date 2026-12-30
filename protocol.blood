@@ -3,6 +3,7 @@ namespace artery.protocol
 pub const HEADER_SIZE: u64 = 12u64;
 pub const ACCEPTED: u8 = 1u8;
 pub const COMPLETE: u8 = 2u8;
+pub const FINISHED: u8 = 3u8;
 
 // The last byte of the magic is the experimental wire version.
 pub fn encode(size: u64) -> std.bytes.Bytes {

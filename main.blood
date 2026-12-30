@@ -1,5 +1,89 @@
 namespace artery
 
-pub fn main() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Artery R01 loopback prototype");
+priv layer TerminalProgress: transfer.Progress needs { std.sys.Stdio } {
+    fn update(done: u64, total: u64) {
+        std.sys.Stdio.eprintln("${done}/${total} bytes streamed");
+    }
+}
+
+priv fn usage() needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Controlled plaintext prototype. Synthetic data and IPv4 loopback only.");
+    std.sys.Stdio.eprintln("Usage: artery send IP PORT SOURCE");
+    std.sys.Stdio.eprintln("       artery receive IP PORT DESTINATION --accept");
+}
+
+priv fn io_error(kind: std.sys.IoKind) -> str {
+    match kind {
+        .TimedOut => "Timed out waiting for the peer.",
+        .Exists => "Destination already exists.",
+        .NotFound => "A required file or directory does not exist.",
+        .Denied | .NotPermitted => "Permission denied.",
+        .Other { code } => "Transfer I/O failed (OS error ${code}).",
+        .BrokenPipe => "Peer closed the connection during a write.",
+        _ => "Transfer I/O failed.",
+    }
+}
+
+priv fn endpoint(ip: str, port_text: str) -> Option<std.sys.SocketAddr> {
+    let octets = (try std.sys.Ipv4Addr.parse(ip)).ok();
+    let .Some(addr) = octets else { return .None };
+    let port = (try std.num.parse_u64(port_text)).ok();
+    let .Some(number) = port else { return .None };
+    if addr.octets()[0] != 127u8 || number == 0u64 || number > 65535u64 {
+        return .None
+    };
+    .Some(std.sys.SocketAddr.v4(addr, number.to_u16()))
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, transfer.Progress }
+    fails { transfer.Problem, std.sys.IoError } {
+    if args.len() == 1u64 && args[0] == "--help" {
+        usage();
+        return 0u8
+    };
+    let send = args.len() == 4u64 && args[0] == "send";
+    let receive = args.len() == 5u64 && args[0] == "receive" && args[4] == "--accept";
+    if !send && !receive {
+        usage();
+        std.sys.Stdio.eprintln("A receiver must explicitly authorize one incoming transfer with --accept.");
+        return 1u8
+    };
+    let .Some(addr) = endpoint(args[1], args[2]) else {
+        std.sys.Stdio.eprintln("Use a numeric IPv4 loopback address (127.0.0.0/8) and a port from 1 to 65535.");
+        return 1u8
+    };
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?;
+    defer { let _ = try std.sys.Signals.close(move watcher); };
+    let count = if send {
+        transfer.send(addr, args[3], watcher)?
+    } else {
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1i32 })?;
+        defer std.sys.Net.close_quiet(move listener);
+        std.sys.Stdio.eprintln("Waiting for one authorized loopback transfer.");
+        transfer.receive(listener, args[3], watcher)?
+    };
+    std.sys.Stdio.eprintln("Transfer complete: ${count} bytes.");
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, TerminalProgress } {
+        try {
+            run(std.os.args())?
+        } catch {
+            transfer.Problem.Cancelled => report_error("Transfer cancelled."),
+            transfer.Problem.InvalidOffer => report_error("Invalid transfer signature, version or length."),
+            transfer.Problem.InvalidSource => report_error("Source must be an ordinary file."),
+            transfer.Problem.SourceChanged => report_error("Source changed during transfer."),
+            transfer.Problem.PeerClosed => report_error("Peer disconnected before the transfer completed."),
+            transfer.Problem.UnexpectedReply => report_error("Peer returned an unexpected transfer status."),
+            transfer.Problem.ExtraPayload => report_error("Peer sent more bytes than declared."),
+            std.sys.IoError { kind, .. } => report_error(io_error(kind)),
+        }
+    }
+}
+
+priv fn report_error(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(message);
+    1u8
 }

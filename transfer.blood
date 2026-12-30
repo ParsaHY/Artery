@@ -1,0 +1,196 @@
+namespace artery.transfer
+
+pub const BUFFER_SIZE: u64 = 262144u64;
+const IDLE_NS: u64 = 10000000000u64;
+const PROGRESS_STEP: u64 = 67108864u64;
+
+pub service Progress {
+    fn update(done: u64, total: u64);
+}
+
+pub enum Problem {
+    Cancelled,
+    InvalidOffer,
+    InvalidSource,
+    SourceChanged,
+    PeerClosed,
+    UnexpectedReply,
+    ExtraPayload,
+}
+
+priv fn cancelled(watcher: std.sys.SignalWatcher)
+    needs { std.sys.Signals } fails { Problem, std.sys.IoError } {
+    if std.sys.Signals.try_recv(watcher)?.is_some() {
+        fail Problem.Cancelled
+    };
+}
+
+// The socket stays nonblocking. Short poll slices let the CLI cancel without a worker.
+priv fn wait_ready(fd: std.os.Fd, events: i16, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Signals, std.os.Libc } fails { Problem, std.sys.IoError } {
+    let started = std.perf.now_ns();
+    loop {
+        cancelled(watcher)?;
+        if std.perf.now_ns() - started >= IDLE_NS {
+            fail std.sys.io(.TimedOut, "")
+        };
+        let result = std.os.term_poll(fd.borrow().raw_fd(), events, 100i32);
+        if result > 0i32 {
+            return
+        };
+        if result < 0i32 && result != -std.os.EINTR {
+            fail std.sys.io_of(-result, "")
+        };
+    }
+}
+
+priv fn recv(fd: std.os.Fd, mut buffer: std.bytes.Bytes, limit: u64, watcher: std.sys.SignalWatcher) -> u64
+    needs { std.sys.Net, std.sys.Signals, std.os.Libc } fails { Problem, std.sys.IoError } {
+    cancelled(watcher)?;
+    loop {
+        try {
+            return std.sys.Net.recv_upto(fd, mut buffer, limit)?
+        } catch {
+            e => if !(e.kind is .WouldBlock) { fail e },
+        };
+        wait_ready(fd, std.os.POLLIN, watcher)?;
+    }
+}
+
+priv fn write_socket(fd: std.os.Fd, buffer: std.bytes.Bytes, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Signals, std.os.Libc } fails { Problem, std.sys.IoError } {
+    let offset = 0u64;
+    while offset < buffer.len() {
+        cancelled(watcher)?;
+        let count = try {
+            std.sys.Net.send_from(fd, buffer, offset)?
+        } catch {
+            e => {
+                if !(e.kind is .WouldBlock) { fail e };
+                wait_ready(fd, std.os.POLLOUT, watcher)?;
+                continue
+            },
+        };
+        if count == 0u64 { fail Problem.PeerClosed };
+        offset = offset + count;
+    }
+}
+
+priv fn read_exact(fd: std.os.Fd, mut buffer: std.bytes.Bytes, length: u64, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Signals, std.os.Libc } fails { Problem, std.sys.IoError } {
+    buffer.clear();
+    while buffer.len() < length {
+        let remaining = length - buffer.len();
+        if recv(fd, mut buffer, remaining, watcher)? == 0u64 {
+            fail Problem.PeerClosed
+        };
+    }
+}
+
+priv fn expect_reply(fd: std.os.Fd, mut buffer: std.bytes.Bytes, expected: u8, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Signals, std.os.Libc } fails { Problem, std.sys.IoError } {
+    read_exact(fd, mut buffer, 1u64, watcher)?;
+    if buffer.view_of()[0] != expected {
+        fail Problem.UnexpectedReply
+    };
+}
+
+priv fn reply(fd: std.os.Fd, mut buffer: std.bytes.Bytes, status: u8, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Net, std.sys.Signals, std.os.Libc } fails { Problem, std.sys.IoError } {
+    buffer.clear();
+    buffer.push_byte(status);
+    write_socket(fd, buffer, watcher)?
+}
+
+priv fn progress(before: u64, after: u64, total: u64) needs { Progress } {
+    if after < total && after / PROGRESS_STEP != before / PROGRESS_STEP {
+        Progress.update(after, total)
+    }
+}
+
+pub fn send(addr: std.sys.SocketAddr, path: str, watcher: std.sys.SignalWatcher) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, Progress } fails { Problem, std.sys.IoError } {
+    // Check before opening to avoid opening a known device or FIFO. Check the actual fd too.
+    if !(std.sys.Fs.stat(path)?.kind is .File) {
+        fail Problem.InvalidSource
+    };
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?;
+    defer std.sys.Fs.close_quiet(move file);
+    let source = std.sys.Fs.stat_fd(file)?;
+    if !(source.kind is .File) { fail Problem.InvalidSource };
+
+    let peer = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 10i64, nsec: 0i64 }))?;
+    defer std.sys.Net.close_quiet(move peer);
+    std.sys.Net.set_nonblocking(peer, true)?;
+    write_socket(peer, artery.protocol.encode(source.len), watcher)?;
+
+    let buffer = std.bytes.Bytes.with_capacity(BUFFER_SIZE);
+    expect_reply(peer, mut buffer, artery.protocol.ACCEPTED, watcher)?;
+    Progress.update(0u64, source.len);
+    let sent = 0u64;
+    while sent < source.len {
+        cancelled(watcher)?;
+        buffer.clear();
+        let count = std.sys.Fs.read_some(file, mut buffer)?;
+        if count == 0u64 || count > source.len - sent {
+            fail Problem.SourceChanged
+        };
+        write_socket(peer, buffer, watcher)?;
+        progress(sent, sent + count, source.len);
+        sent = sent + count;
+    };
+    let final_stat = std.sys.Fs.stat_fd(file)?;
+    if final_stat.len != source.len || final_stat.modified != source.modified || final_stat.changed != source.changed {
+        fail Problem.SourceChanged
+    };
+    reply(peer, mut buffer, artery.protocol.FINISHED, watcher)?;
+    std.sys.Net.shutdown_write(peer)?;
+    expect_reply(peer, mut buffer, artery.protocol.COMPLETE, watcher)?;
+    sent
+}
+
+pub fn receive(listener: std.os.Fd, path: str, watcher: std.sys.SignalWatcher) -> u64
+    needs { std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, Progress } fails { Problem, std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { fail std.sys.io(.Exists, "") };
+    std.sys.Net.set_nonblocking(listener, true)?;
+    wait_ready(listener, std.os.POLLIN, watcher)?;
+    let peer = std.sys.Net.accept_nonblocking(listener)?;
+    defer std.sys.Net.close_quiet(move peer);
+
+    let buffer = std.bytes.Bytes.with_capacity(BUFFER_SIZE);
+    read_exact(peer, mut buffer, artery.protocol.HEADER_SIZE, watcher)?;
+    let .Some(total) = artery.protocol.decode(buffer) else {
+        fail Problem.InvalidOffer
+    };
+    if total > 9223372036854775807u64 { fail Problem.InvalidOffer };
+
+    let target = std.path.OsPath.from_str(path);
+    let staging = std.sys.AtomicFile.create_os(target, 384u32)?;
+    let (temporary, file) = std.sys.AtomicFile.into_parts(move staging);
+    defer { let _ = try std.sys.Fs.remove_os(temporary); };
+
+    // Own the staging descriptor in this scope, including on errors. Close it before publication.
+    {
+        errdefer std.sys.Fs.close_quiet(move file);
+        reply(peer, mut buffer, artery.protocol.ACCEPTED, watcher)?;
+        Progress.update(0u64, total);
+        let received = 0u64;
+        while received < total {
+            buffer.clear();
+            let count = recv(peer, mut buffer, std.num.min(BUFFER_SIZE, total - received), watcher)?;
+            if count == 0u64 { fail Problem.PeerClosed };
+            std.sys.Fs.write_all(file, buffer)?;
+            progress(received, received + count, total);
+            received = received + count;
+        };
+        expect_reply(peer, mut buffer, artery.protocol.FINISHED, watcher)?;
+        buffer.clear();
+        if recv(peer, mut buffer, 1u64, watcher)? != 0u64 { fail Problem.ExtraPayload };
+    };
+    std.sys.Fs.close(move file)?;
+    cancelled(watcher)?;
+    // Hard-link publication is atomic and fails if any entry already owns the target name.
+    std.sys.Fs.link_os(temporary, target)?;
+    reply(peer, mut buffer, artery.protocol.COMPLETE, watcher)?;
+    total
+}
