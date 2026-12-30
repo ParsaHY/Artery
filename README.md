@@ -92,7 +92,8 @@ printf 'first\n' > "$scratch/first.txt"
 The receiver displays the authenticated offer before opening any destination
 file for writing. Enter `yes` within ten seconds to accept or press Enter to
 reject. The receiver preserves valid UTF-8 filenames, with numbered renames on
-collision by default. Add `--skip` or `--overwrite` to apply that decision to the
+collision by default, and reports the saved filename. For a name at the Linux
+filename limit, it shortens the basename at a UTF-8 boundary to fit the suffix. Add `--skip` or `--overwrite` to apply that decision to the
 batch. Previously verified and published files remain if a later file fails.
 An interrupted transfer can be started again manually. A restart offers the
 whole batch.

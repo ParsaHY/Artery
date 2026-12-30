@@ -19,9 +19,16 @@ priv layer TerminalProgress: transfer.Progress needs { std.sys.Stdio } {
         std.sys.Stdio.eprintln("File ${index}: ${display} (${size} bytes)");
     }
 
-    fn file_result(index: u64, status: u8) {
-        let result = if status == protocol.COMPLETE { "completed" } else { "skipped" };
-        std.sys.Stdio.eprintln("File ${index}: ${result}.");
+    fn file_result(index: u64, result: transfer.FileResult) {
+        match result {
+            .Completed => std.sys.Stdio.eprintln("File ${index}: completed."),
+            .Saved { name } => {
+                let display = std.text.escape_term_hazards(name);
+                std.sys.Stdio.eprintln("File ${index}: saved as ${display}.");
+            },
+            .Skipped => std.sys.Stdio.eprintln("File ${index}: skipped."),
+            .Interrupted => std.sys.Stdio.eprintln("File ${index}: completion unconfirmed."),
+        }
     }
 
     fn prompt(count: u64) {
@@ -53,6 +60,10 @@ priv fn io_error(kind: std.sys.IoKind) -> str {
         .Other { code } => {
             if code == std.os.ENOSPC { "Destination storage is full." }
             else if code == std.os.EFBIG { "Destination file exceeds the filesystem or process size limit." }
+            else if code == std.os.ECONNREFUSED { "Peer refused the connection. Check the address and port and start the receiver." }
+            else if code == std.os.ENETUNREACH || code == std.os.EHOSTUNREACH { "Peer is unreachable. Check the local network and receiver address." }
+            else if code == std.os.EADDRNOTAVAIL { "The bind address is unavailable on this device." }
+            else if code == std.os.EADDRINUSE { "The local address and port are already in use." }
             else { "Transfer I/O failed (OS error ${code})." }
         },
         .BrokenPipe => "Peer closed the connection during a write.",

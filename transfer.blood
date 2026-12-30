@@ -9,8 +9,15 @@ pub service Progress {
     fn update(done: u64, total: u64, bytes_per_second: f64);
     fn verifying(total: u64);
     fn file_offer(index: u64, name: str, size: u64);
-    fn file_result(index: u64, status: u8);
+    fn file_result(index: u64, result: FileResult);
     fn prompt(count: u64);
+}
+
+pub enum FileResult {
+    Completed,
+    Saved { name: str },
+    Skipped,
+    Interrupted,
 }
 
 pub enum Problem {
@@ -271,26 +278,37 @@ priv fn occupied(path: str) -> bool needs { std.sys.Fs } fails { Problem, std.sy
     true
 }
 
-priv fn publish(temporary: std.path.OsPath, path: str, conflict: Collision) -> bool
+priv fn publish(temporary: std.path.OsPath, path: str, conflict: Collision) -> Option<str>
     needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let .Some(leaf) = (try std.path.file_name(path)).ok() else { fail Problem.InvalidDestination };
     if conflict is .Overwrite {
         let _ = occupied(path)?;
         std.sys.Fs.rename_os(temporary, std.path.OsPath.from_str(path))?;
-        return true
+        return .Some(leaf)
     };
+    let parent = (try std.path.parent(path)).ok().unwrap_or(".");
+    let bytes = std.text.into_bytes(leaf.clone());
     let index = 0u64;
     while index <= 100u64 {
-        let candidate = if index == 0u64 { path.clone() } else { "${path}.${index}" };
+        let name = if index == 0u64 { leaf.clone() } else {
+            let suffix = ".${index}";
+            let suffix_len = std.text.into_bytes(suffix.clone()).len();
+            let limit = std.num.min(bytes.len(), artery.protocol.MAX_NAME - suffix_len);
+            let end = std.bytes.utf8_safe_prefix_len(bytes, limit);
+            let prefix = (try std.text.from_utf8_slice(bytes.view_range(0u64, end))).ok().unwrap_or("");
+            "${prefix}${suffix}"
+        };
+        let candidate = "${parent}/${name}";
         try {
             std.sys.Fs.link_os(temporary, std.path.OsPath.from_str(candidate))?;
-            return true
+            return .Some(name)
         } catch {
             e => if !(e.kind is .Exists) { fail e },
         };
         if index == 0u64 {
             let _ = occupied(candidate)?;
         };
-        if conflict is .Skip { return false };
+        if conflict is .Skip { return .None };
         index = index + 1u64;
     };
     fail std.sys.io(.Exists, "")
@@ -335,17 +353,18 @@ pub fn receive(listener: std.os.Fd, path: str, conflict: Collision, cert: str, k
         reply(peer, session, mut buffer, artery.protocol.SKIPPED, watcher)?;
         fail Problem.Skipped
     };
-    if !receive_payload(peer, session, mut buffer, anchored, total, conflict, true, watcher)? {
+    if receive_payload(peer, session, mut buffer, anchored, total, conflict, true, watcher)?.is_none() {
         fail Problem.Skipped
     };
     shutdown(peer, session, 0u32, watcher)?;
     total
 }
 
-priv fn receive_payload(peer: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, anchored: str, total: u64, conflict: Collision, legacy: bool, watcher: std.sys.SignalWatcher) -> bool
+priv fn receive_payload(peer: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, anchored: str, total: u64, conflict: Collision, legacy: bool, watcher: std.sys.SignalWatcher) -> Option<str>
     needs { std.sys.Fs, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
-    let target = std.path.OsPath.from_str(anchored);
-    let staging = std.sys.AtomicFile.create_os(target, 384u32)?;
+    let parent = (try std.path.parent(anchored)).ok().unwrap_or(".");
+    let temp_base = std.path.OsPath.from_str("${parent}/.artery-part");
+    let staging = std.sys.AtomicFile.create_os(temp_base, 384u32)?;
     let (temporary, file) = std.sys.AtomicFile.into_parts(move staging);
     defer { let _ = try std.sys.Fs.remove_os(temporary); };
 
@@ -379,12 +398,12 @@ priv fn receive_payload(peer: std.os.Fd, session: artery.platform_tls.Session, m
     };
     std.sys.Fs.close(move file)?;
     cancelled(watcher)?;
-    if !publish(temporary, anchored, conflict)? {
+    let .Some(saved) = publish(temporary, anchored, conflict)? else {
         reply(peer, session, mut buffer, artery.protocol.SKIPPED, watcher)?;
-        return false
+        return .None
     };
     reply(peer, session, mut buffer, artery.protocol.COMPLETE, watcher)?;
-    true
+    .Some(saved)
 }
 
 priv struct FileOffer {
@@ -434,10 +453,11 @@ pub fn send_batch(addr: std.sys.SocketAddr, paths: Vec<str>, cert: str, key: str
         let path = paths[index];
         let source = sources[index];
         index = index + 1u64;
+        errdefer Progress.file_result(index, .Interrupted);
         read_exact(peer, session, mut buffer, 1u64, watcher)?;
         let status = buffer.view_of()[0];
         if status == artery.protocol.SKIPPED {
-            Progress.file_result(index, status);
+            Progress.file_result(index, .Skipped);
             skipped = skipped + 1u64;
             continue
         };
@@ -459,7 +479,7 @@ pub fn send_batch(addr: std.sys.SocketAddr, paths: Vec<str>, cert: str, key: str
         } else {
             fail Problem.UnexpectedReply
         };
-        Progress.file_result(index, outcome);
+        Progress.file_result(index, if outcome == artery.protocol.COMPLETE { .Completed } else { .Skipped });
     };
     shutdown(peer, session, 1u32, watcher)?;
     expect_reply(peer, session, mut buffer, artery.protocol.COMPLETE, watcher)?;
@@ -541,19 +561,21 @@ pub fn receive_batch(listener: std.os.Fd, root_path: str, conflict: Collision, c
     index = 0u64;
     for offer in offers {
         index = index + 1u64;
+        errdefer Progress.file_result(index, .Interrupted);
         let anchored = "/proc/self/fd/${root}/${offer.name}";
         let existing = occupied(anchored)?;
         if existing && conflict is .Skip {
             reply(peer, session, mut buffer, artery.protocol.SKIPPED, watcher)?;
-            Progress.file_result(index, artery.protocol.SKIPPED);
+            Progress.file_result(index, .Skipped);
             skipped = skipped + 1u64;
             continue
         };
-        if receive_payload(peer, session, mut buffer, anchored, offer.size, conflict, false, watcher)? {
-            Progress.file_result(index, artery.protocol.COMPLETE);
+        let saved = receive_payload(peer, session, mut buffer, anchored, offer.size, conflict, false, watcher)?;
+        if saved is .Some(name) {
+            Progress.file_result(index, .Saved { name: name });
             completed = completed + 1u64;
         } else {
-            Progress.file_result(index, artery.protocol.SKIPPED);
+            Progress.file_result(index, .Skipped);
             skipped = skipped + 1u64;
         };
     };

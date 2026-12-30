@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 LOOPBACK = "127.0.0.1"
+BATCH_LOOPBACK = "127.0.0.2"
 READY = b"Waiting for one authorized loopback transfer.\n"
 
 
@@ -97,9 +98,9 @@ def client_context(server_cert, credentials):
 
 
 @contextlib.contextmanager
-def peer(port, server_cert, credentials):
+def peer(port, server_cert, credentials, address=LOOPBACK):
     ctx = client_context(server_cert, credentials)
-    with socket.create_connection((LOOPBACK, port), timeout=4) as raw:
+    with socket.create_connection((address, port), timeout=4) as raw:
         with ctx.wrap_socket(raw) as conn:
             assert conn.version() == "TLSv1.3"
             yield conn
@@ -292,14 +293,17 @@ def test_rejections(binary, root, alice, bob, stranger, expired):
 
 
 @contextlib.contextmanager
-def batch_receiver(binary, destination, credentials, *options, env=None):
+def batch_receiver(binary, destination, credentials, *options, env=None, advertise=False):
     with socket.socket() as reserve:
-        reserve.bind((LOOPBACK, 0))
+        reserve.bind((BATCH_LOOPBACK, 0))
         port = reserve.getsockname()[1]
-    command = [binary, "receive-batch", LOOPBACK, str(port), destination,
+    command = [binary, "receive-batch", BATCH_LOOPBACK, str(port), destination,
                *credentials, *options]
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as process:
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE, env=env, bufsize=0) as process:
         try:
+            if advertise:
+                assert select.select([process.stderr], [], [], 5)[0], "Advertisement timed out"
+                assert b"Use a manual IP address and port" in process.stderr.readline()
             assert select.select([process.stderr], [], [], 5)[0], "Batch readiness timed out"
             assert process.stderr.readline() == b"Waiting for one authenticated batch.\n"
             yield process, port
@@ -309,9 +313,16 @@ def batch_receiver(binary, destination, credentials, *options, env=None):
                 process.wait(timeout=5)
 
 
-def test_batches(binary, root, alice, bob, large):
-    source = root / "batch-source"
-    destination = root / "batch-destination"
+def test_batches(binary, root, large):
+    alice_root, bob_root = root / "alice-instance", root / "bob-instance"
+    alice_root.mkdir(mode=0o700)
+    bob_root.mkdir(mode=0o700)
+    alice = (*identity(alice_root, "alice"), alice_root / "bob-trust.pem")
+    bob = (*identity(bob_root, "bob"), bob_root / "alice-trust.pem")
+    enroll(binary, bob[0], alice[2])
+    enroll(binary, alice[0], bob[2])
+    source = alice_root / "files"
+    destination = bob_root / "files"
     source.mkdir()
     destination.mkdir()
     empty = source / "empty"
@@ -324,20 +335,24 @@ def test_batches(binary, root, alice, bob, large):
     else:
         payload.write_bytes(b"batch payload" * 20000)
 
-    diagnostics = root / "diagnostics"
+    diagnostics = bob_root / "diagnostics"
     diagnostics.mkdir(mode=0o700)
     env = {**os.environ, "ARTERY_DOWNLOAD_DIR": str(destination),
            "ARTERY_DIAGNOSTICS_DIR": str(diagnostics)}
     record = diagnostics / "artery-last-operation"
+    sender_diagnostics = alice_root / "diagnostics"
+    sender_diagnostics.mkdir(mode=0o700)
+    sender_env = {**os.environ, "ARTERY_DIAGNOSTICS_DIR": str(sender_diagnostics)}
 
     for answer, flags, expected in ((b"no\n", (), None),
-                                     (b"yes\n", (), b"2 completed, 0 skipped"),
+                                     (b"yes\n", ("--name", "Bob"), b"2 completed, 0 skipped"),
                                      (b"yes\n", ("--skip",), b"0 completed, 2 skipped")):
-        with batch_receiver(binary, "--default", bob, *flags, env=env) as (receiver_process, port):
-            command = [binary, "send-batch", LOOPBACK, str(port), *alice, empty, payload]
-            with subprocess.Popen(command, stderr=subprocess.PIPE) as sender_process:
-                _, receiver_output = receiver_process.communicate(answer, timeout=20)
-                _, sender_output = sender_process.communicate(timeout=20)
+        with batch_receiver(binary, "--default", bob, *flags, env=env,
+                            advertise=flags[:1] == ("--name",)) as (receiver_process, port):
+            command = [binary, "send-batch", BATCH_LOOPBACK, str(port), *alice, empty, payload]
+            with subprocess.Popen(command, stderr=subprocess.PIPE, env=sender_env) as sender_process:
+                _, receiver_output = receiver_process.communicate(answer, timeout=180)
+                _, sender_output = sender_process.communicate(timeout=180)
             assert b"Authenticated offer for 2 files" in receiver_output, receiver_output
             assert record.read_bytes() == (b"receive ok\n" if expected else b"receive failed\n")
             assert record.stat().st_mode & 0o777 == 0o600
@@ -350,15 +365,31 @@ def test_batches(binary, root, alice, bob, large):
                 assert expected in receiver_output and expected in sender_output
                 for file in (empty, payload):
                     assert sha256(destination / file.name) == sha256(file)
+    assert (sender_diagnostics / "artery-last-operation").read_bytes() == b"send ok\n"
+    long_file = source / ("é" * 127 + "x")
+    long_file.write_bytes(b"rename payload")
+    existing = destination / long_file.name
+    existing.write_bytes(b"existing file")
+    renamed = destination / ("é" * 126 + ".1")
+    with batch_receiver(binary, destination, bob) as (receiver_process, port):
+        command = [binary, "send-batch", BATCH_LOOPBACK, str(port), *alice, long_file]
+        with subprocess.Popen(command, stderr=subprocess.PIPE, env=sender_env) as sender_process:
+            _, receiver_output = receiver_process.communicate(b"yes\n", timeout=20)
+            expect_exit(sender_process, b"1 completed, 0 skipped", status=0)
+        assert receiver_process.returncode == 0, receiver_output
+        assert f"saved as {renamed.name}.".encode() in receiver_output
+    assert existing.read_bytes() == b"existing file"
+    assert sha256(renamed) == sha256(long_file)
+
     for invalid in (b"ART\x02\x00\x01", b"ART\x03\x00\x81",
                     b"ART\x03\x00\x01" + struct.pack(">QH", 1, 2) + b".."):
         with batch_receiver(binary, destination, bob) as (process, port):
-            with peer(port, bob[0], alice[:2]) as conn:
+            with peer(port, bob[0], alice[:2], BATCH_LOOPBACK) as conn:
                 conn.sendall(invalid)
                 error = expect_exit(process, b"Invalid transfer")
                 assert b"Authenticated offer" not in error
     with batch_receiver(binary, destination, bob) as (process, port):
-        with peer(port, bob[0], alice[:2]) as conn:
+        with peer(port, bob[0], alice[:2], BATCH_LOOPBACK) as conn:
             name = b"corrupt"
             conn.sendall(b"ART\x03\x00\x01" + struct.pack(">QH", 1, len(name)) + name)
             process.stdin.write(b"yes\n")
@@ -368,9 +399,28 @@ def test_batches(binary, root, alice, bob, large):
             conn.sendall(b"x\x03" + bytes(32))
             expect_exit(process, b"did not match the SHA-256 digest")
         assert not (destination / "corrupt").exists()
+    with batch_receiver(binary, destination, bob) as (process, port):
+        error = run(binary, "send-batch", BATCH_LOOPBACK, str(port),
+                    alice[0], alice[1], alice[0], empty, success=False)
+        assert b"TLS authentication" in error, error
+        error = expect_exit(process, b"TLS authentication")
+        assert b"Authenticated offer" not in error
+    with socket.socket() as closed_port:
+        closed_port.bind((BATCH_LOOPBACK, 0))
+        error = run(binary, "send-batch", BATCH_LOOPBACK,
+                    str(closed_port.getsockname()[1]), *alice, empty, success=False)
+        assert b"Check the address and port" in error, error
+
+    outside = bob_root / "unexpected"
+    outside.symlink_to(destination, target_is_directory=True)
+    error = run(binary, "receive-batch", BATCH_LOOPBACK, "47691", outside, *bob, success=False)
+    assert b"without symlinks or parent traversal" in error, error
+
     subprocess.run([binary, "clear-diagnostics"], env=env, capture_output=True, check=True)
     assert not record.exists()
-    assert sorted(file.name for file in destination.iterdir()) == sorted([empty.name, payload.name])
+    assert {file.name for file in destination.iterdir()} == {
+        empty.name, payload.name, existing.name, renamed.name,
+    }
     print("Batch approval, rejection, file integrity, collisions, malformed manifests, "
           "default directory and diagnostic deletion passed", flush=True)
 
@@ -392,7 +442,7 @@ def main():
         enroll(binary, bob[0], bob_pin)
         enroll(binary, stranger[0], alice_pin, success=False)
         test_transfers(binary, root, (*alice, bob_pin), (*bob, alice_pin), args.large)
-        test_batches(binary, root, (*alice, bob_pin), (*bob, alice_pin), args.large)
+        test_batches(binary, root, args.large)
         test_rejections(binary, root, alice, (*bob, alice_pin), stranger, expired)
 
 
