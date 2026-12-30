@@ -3,5 +3,16 @@ Package {
     version: "0.1.0"
     entry: "artery.main"
     toolchain: "0.0.28"
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: [
+            "artery_tls_init", "artery_tls_open", "artery_tls_handshake",
+            "artery_tls_validate_peer",
+            "artery_tls_read", "artery_tls_write", "artery_tls_shutdown", "artery_tls_free",
+        ]
+        linux: Link {
+            c_sources: ["platform/linux/tls.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
+            libs: ["ssl", "crypto"]
+        }
+    }
 }

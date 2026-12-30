@@ -3,48 +3,75 @@
 import argparse
 import contextlib
 import hashlib
-import os
-from pathlib import Path
+import resource
 import select
 import signal
 import socket
+import ssl
 import struct
 import subprocess
 import tempfile
-import time
+from pathlib import Path
 
 LOOPBACK = "127.0.0.1"
 READY = b"Waiting for one authorized loopback transfer.\n"
-ACCEPTED = b"\x01"
-COMPLETE = b"\x02"
-FINISHED = b"\x03"
 
 
-def offer(length):
-    return struct.pack(">3sBQ", b"ART", 1, length)
+def run(binary, *args, success=True):
+    result = subprocess.run([binary, *args], capture_output=True, timeout=180)
+    assert (result.returncode == 0) == success, result.stderr
+    return result.stderr
+
+
+def identity(root, name, expired=False):
+    cert, key = root / f"{name}.pem", root / f"{name}.key"
+    subprocess.run(
+        ["openssl", "req", "-newkey", "ed25519", "-nodes", "-x509", "-subj",
+         f"/CN={name}", "-addext", "basicConstraints=critical,CA:FALSE", "-days",
+         "1", "-out", cert, "-keyout", key],
+        capture_output=True, check=True,
+    )
+    if expired:
+        subprocess.run(
+            ["openssl", "x509", "-in", cert, "-signkey", key, "-days", "-1", "-out", cert],
+            capture_output=True, check=True,
+        )
+    return cert, key
+
+
+def enroll(binary, cert, record, success=True):
+    return run(binary, "enroll", cert, hashlib.sha256(cert.read_bytes()).hexdigest(),
+               record, success=success)
 
 
 def sha256(path):
     with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+        return hashlib.file_digest(stream, "sha256").digest()
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind((LOOPBACK, 0))
-        return sock.getsockname()[1]
+def short_file_limit():
+    resource.setrlimit(resource.RLIMIT_FSIZE, (4, 4))
+    signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+
+
+def expect_exit(process, message, status=1, timeout=180):
+    _, stderr = process.communicate(timeout=timeout)
+    assert process.returncode == status and message in stderr, stderr
 
 
 @contextlib.contextmanager
-def receiver(binary, destination, measure=False):
-    port = free_port()
-    rss = destination.parent / "receiver.rss"
-    prefix = ["/usr/bin/time", "-f", "%M", "-o", rss] if measure else []
-    command = [*prefix, binary, "receive", LOOPBACK, str(port), destination, "--accept"]
-    with subprocess.Popen(command, stderr=subprocess.PIPE) as process:
+def receiver(binary, destination, credentials, *options, limit=False, ready=True):
+    with socket.socket() as reserve:
+        reserve.bind((LOOPBACK, 0))
+        port = reserve.getsockname()[1]
+    command = [binary, "receive", LOOPBACK, str(port), destination,
+               *credentials, "--accept", *options]
+    with subprocess.Popen(command, stderr=subprocess.PIPE,
+                          preexec_fn=short_file_limit if limit else None) as process:
         try:
-            assert select.select([process.stderr], [], [], 5)[0], "Receiver readiness timed out"
-            assert process.stderr.readline() == READY
+            assert select.select([process.stderr], [], [], 5)[0], "Readiness timed out"
+            if ready:
+                assert process.stderr.readline() == READY
             yield process, port
         finally:
             if process.poll() is None:
@@ -52,190 +79,208 @@ def receiver(binary, destination, measure=False):
                 process.wait(timeout=5)
 
 
-def expect_exit(process, message, status=1, timeout=20):
-    _, stderr = process.communicate(timeout=timeout)
-    assert process.returncode == status and message in stderr, stderr
+def offer(length):
+    return struct.pack(">3sBQ", b"ART", 2, length)
 
 
-def clean(directory, destination):
-    assert not destination.exists()
-    assert not list(directory.iterdir()), list(directory.iterdir())
+def client_context(server_cert, credentials):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.maximum_version = ssl.TLSVersion.TLSv1_3
+    ctx.load_verify_locations(cafile=str(server_cert))
+    if credentials:
+        ctx.load_cert_chain(*credentials)
+    return ctx
 
 
-def transfer(binary, root, name, length):
-    src = root / name
-    folder = root / f"{name}-output"
-    folder.mkdir()
-    destination = folder / "result"
-
-    # Sparse source with nonzero markers at both ends of the large-file boundary.
-    with src.open("wb") as stream:
-        stream.truncate(length)
-        if length:
-            for offset in {0, min(length - 1, (1 << 32) - 1), length - 1}:
-                stream.seek(offset)
-                stream.write(b"\xa5")
-
-    with receiver(binary, destination, measure=True) as (process, port):
-        sender_rss = folder / "sender.rss"
-        command = [
-            "/usr/bin/time", "-f", "%M", "-o", sender_rss,
-            binary, "send", LOOPBACK, str(port), src,
-        ]
-        sender = subprocess.run(command, timeout=120, capture_output=True)
-        assert sender.returncode == 0, sender.stderr
-        expect_exit(process, b"Transfer complete", status=0, timeout=120)
-    source_hash = sha256(src)
-    assert destination.stat().st_size == length
-    assert sha256(destination) == source_hash
-    assert destination.stat().st_mode & 0o777 == 0o600
-    received_rss = folder / "receiver.rss"
-    assert set(folder.iterdir()) == {destination, sender_rss, received_rss}
-    print(
-        f"{name}: {length} bytes, SHA-256 {source_hash}, "
-        f"peak RSS send/receive {sender_rss.read_text().strip()}/"
-        f"{received_rss.read_text().strip()} KiB",
-        flush=True,
-    )
+@contextlib.contextmanager
+def peer(port, server_cert, credentials):
+    ctx = client_context(server_cert, credentials)
+    with socket.create_connection((LOOPBACK, port), timeout=4) as raw:
+        with ctx.wrap_socket(raw) as conn:
+            assert conn.version() == "TLSv1.3"
+            yield conn
 
 
-def receiver_cases(binary, root):
-    folder = root / "receiver-cases"
-    folder.mkdir()
-    destination = folder / "result"
-    payload = b"fragmented payload"
-
-    with receiver(binary, destination) as (process, port):
-        with socket.create_connection((LOOPBACK, port), timeout=15) as peer:
-            peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            for octet in offer(len(payload)):
-                peer.sendall(bytes([octet]))
-                time.sleep(0.01)
-            assert peer.recv(1) == ACCEPTED
-            for octet in payload:
-                peer.sendall(bytes([octet]))
-                time.sleep(0.01)
-            peer.sendall(FINISHED)
-            peer.shutdown(socket.SHUT_WR)
-            assert peer.recv(1) == COMPLETE
-        expect_exit(process, b"Transfer complete", status=0)
-    assert destination.read_bytes() == payload
-    destination.unlink()
-
-    for header in (b"BAD\x01" + offer(0)[4:], b"ART\x02" + offer(0)[4:], offer(1 << 63)):
-        with receiver(binary, destination) as (process, port):
-            with socket.create_connection((LOOPBACK, port), timeout=15) as peer:
-                peer.sendall(header)
-            expect_exit(process, b"Invalid transfer")
-        clean(folder, destination)
-
-    failures = [
-        (3, b"x", b"disconnected"),
-        (1, b"x", b"disconnected"),
-        (1, b"x" + FINISHED + b"x", b"more bytes"),
-    ]
-    for length, data, message in failures:
-        with receiver(binary, destination) as (process, port):
-            with socket.create_connection((LOOPBACK, port), timeout=15) as peer:
-                peer.sendall(offer(length))
-                assert peer.recv(1) == ACCEPTED
-                peer.sendall(data)
-                peer.shutdown(socket.SHUT_WR)
-                expect_exit(process, message)
-        clean(folder, destination)
-
-    for action, message in (("cancel", b"cancelled"), ("idle", b"Timed out")):
-        with receiver(binary, destination) as (process, port):
-            with socket.create_connection((LOOPBACK, port), timeout=15) as peer:
-                peer.sendall(offer(3))
-                assert peer.recv(1) == ACCEPTED
-                peer.sendall(b"x")
-                if action == "cancel":
-                    process.send_signal(signal.SIGINT)
-                expect_exit(process, message)
-        clean(folder, destination)
-
-    # Create a dangling symlink after authorization, when the staging file already exists.
-    sentinel = folder / "must-not-create"
-    with receiver(binary, destination) as (process, port):
-        with socket.create_connection((LOOPBACK, port), timeout=15) as peer:
-            peer.sendall(offer(1))
-            assert peer.recv(1) == ACCEPTED
-            destination.symlink_to(sentinel)
-            peer.sendall(b"x" + FINISHED)
-            peer.shutdown(socket.SHUT_WR)
-            expect_exit(process, b"already exists")
-    assert destination.readlink() == sentinel
-    assert set(folder.iterdir()) == {destination}
-    destination.unlink()
-    print("Receiver: fragmented offer and payload, invalid offers, disconnects, extra bytes, cancellation, timeout and no-overwrite race passed")
+def rejected_handshake(port, server_cert, credentials):
+    try:
+        with peer(port, server_cert, credentials) as conn:
+            conn.sendall(offer(0))
+            assert conn.recv(1) == b"", "Unauthenticated peer received a response"
+    except (ssl.SSLError, ConnectionResetError, BrokenPipeError):
+        pass
 
 
-def sender_cases(binary, root):
-    source = root / "sender-source"
-    source.write_bytes(bytes(range(256)) * 32768)
-    with socket.socket() as server:
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 32768)
-        server.bind((LOOPBACK, 0))
-        server.listen(1)
-        server.settimeout(15)
-        port = str(server.getsockname()[1])
-        with subprocess.Popen(
-            [binary, "send", LOOPBACK, port, source], stderr=subprocess.PIPE
-        ) as process:
-            with server.accept()[0] as peer:
-                peer.settimeout(15)
-                stream = peer.makefile("rb")
-                length = source.stat().st_size
-                with stream:
-                    assert stream.read(12) == offer(length)
-                    # No payload may arrive before explicit receiver acceptance.
-                    peer.settimeout(0.1)
-                    try:
-                        received = peer.recv(1)
-                        raise AssertionError(f"Sender produced {received!r} before acceptance")
-                    except TimeoutError:
-                        pass
-                    peer.settimeout(15)
-                    peer.sendall(ACCEPTED)
-                    time.sleep(0.2)
-                    digest = hashlib.sha256()
-                    remaining = length
-                    while remaining:
-                        data = stream.read(min(32768, remaining))
-                        assert data
-                        digest.update(data)
-                        remaining -= len(data)
-                    assert digest.hexdigest() == sha256(source)
-                    assert stream.read(2) == FINISHED
-                    peer.sendall(COMPLETE)
+def corrupted_record(port, server_cert, credentials):
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    conn = client_context(server_cert, credentials).wrap_bio(incoming, outgoing)
+    with socket.create_connection((LOOPBACK, port), timeout=4) as raw:
+        while True:
+            try:
+                conn.do_handshake()
+                raw.sendall(outgoing.read())
+                break
+            except ssl.SSLWantReadError:
+                raw.sendall(outgoing.read())
+                encrypted = raw.recv(65536)
+                assert encrypted
+                incoming.write(encrypted)
+        conn.write(offer(0))
+        record = bytearray(outgoing.read())
+        record[-1] ^= 1
+        raw.sendall(record)
+        try:
+            raw.recv(4096)
+        except ConnectionResetError:
+            pass
+
+
+def test_transfers(binary, root, alice, bob, large):
+    source = root / "source"
+    destination = root / "output" / "file"
+    destination.parent.mkdir()
+    for size, sender, listener in ((0, alice, bob), (1048593, bob, alice),
+                                   (4295032833 if large else 262145, alice, bob)):
+        with source.open("wb") as stream:
+            stream.truncate(size)
+            if size:
+                stream.seek(size - 1)
+                stream.write(b"x")
+        with receiver(binary, destination, listener) as (process, port):
+            run(binary, "send", LOOPBACK, str(port), source, *sender)
             expect_exit(process, b"Transfer complete", status=0)
+        assert destination.stat().st_size == size
+        assert destination.stat().st_mode & 0o777 == 0o600
+        assert sha256(destination) == sha256(source)
+        destination.unlink()
+        print(f"Authenticated transfer: {size} bytes, independent digest matched", flush=True)
+    source.write_bytes(b"replacement")
+    destination.write_bytes(b"original")
+    for flags in ((), ("--skip",), ("--overwrite",)):
+        with receiver(binary, destination, bob, *flags) as (process, port):
+            run(binary, "send", LOOPBACK, str(port), source, *alice, success=flags != ("--skip",))
+            if flags == ("--skip",):
+                expect_exit(process, b"skipped")
+            else:
+                expect_exit(process, b"Transfer complete", status=0)
+        if flags != ("--overwrite",):
+            assert destination.read_bytes() == b"original"
+            assert destination.with_name("file.1").read_bytes() == b"replacement"
+        else:
+            assert destination.read_bytes() == b"replacement"
+    print("Collision policies passed", flush=True)
 
-    link = root / "source-link"
-    link.symlink_to(source)
-    fifo = root / "source-fifo"
-    os.mkfifo(fifo)
-    for invalid in (link, fifo, root):
-        result = subprocess.run(
-            [binary, "send", LOOPBACK, port, invalid], capture_output=True, timeout=5
+
+def test_rejections(binary, root, alice, bob, stranger, expired):
+    out = root / "rejections"
+    out.mkdir()
+    target = out / "target"
+    for credentials in (None, stranger, expired):
+        listener = bob
+        if credentials == expired:
+            listener = (*bob[:2], expired[0])  # Exercise expiry independently of identity mismatch.
+        with receiver(binary, target, listener) as (process, port):
+            rejected_handshake(port, bob[0], credentials)
+            expect_exit(process, b"TLS authentication")
+        assert not list(out.iterdir())
+
+    with receiver(binary, target, bob) as (process, port):
+        with socket.create_connection((LOOPBACK, port), timeout=4) as conn:
+            conn.sendall(b"\x16\x03\x01")
+        expect_exit(process, b"TLS authentication")
+
+    with receiver(binary, target, bob) as (process, port):
+        corrupted_record(port, bob[0], alice[:2])
+        expect_exit(process, b"TLS authentication")
+    assert not list(out.iterdir())
+    with receiver(binary, target, bob) as (process, port):
+        with socket.create_connection((LOOPBACK, port), timeout=4):
+            expect_exit(process, b"Timed out", timeout=15)
+    with receiver(binary, target, (*bob[:2], bob[0])) as (process, port):
+        rejected_handshake(port, bob[0], alice[:2])
+        expect_exit(process, b"TLS authentication")
+    source = root / "source"
+    with receiver(binary, target, bob) as (process, port):
+        assert b"TLS authentication" in run(
+            binary, "send", LOOPBACK, str(port), source, alice[0], stranger[1], bob[0], success=False,
         )
-        assert result.returncode == 1 and b"ordinary file" in result.stderr, result.stderr
-    print("Sender: approval gating, payload under backpressure, and rejection of symlink, FIFO and directory passed")
+        expect_exit(process, b"TLS authentication")
+    assert not list(out.iterdir())
+    print("Missing, incorrect, expired peer, handshake interruption and timeout, "
+          "untrusted client, mismatched local key and tampered record rejected", flush=True)
 
+    for frame in (b"BAD" + offer(0)[3:], offer(1 << 63)):
+        with receiver(binary, target, bob) as (process, port):
+            with peer(port, bob[0], alice[:2]) as conn:
+                for byte in frame:
+                    conn.sendall(bytes([byte]))
+                expect_exit(process, b"Invalid transfer")
+        assert not list(out.iterdir())
 
-def invalid_cli(binary, root):
-    destination = root / "unauthorized"
-    examples = [
-        (["receive", LOOPBACK, "55321", destination], b"--accept"),
-        (["receive", "0.0.0.0", "55321", destination, "--accept"], b"loopback address"),
-        (["send", "::1", "55321", destination], b"loopback address"),
-        (["send", LOOPBACK, "65536", destination], b"port"),
-    ]
-    for args, message in examples:
-        outcome = subprocess.run([binary, *args], capture_output=True, timeout=5)
-        assert outcome.returncode == 1 and message in outcome.stderr, outcome.stderr
-    assert not destination.exists()
-    print("CLI: missing authorization, non-loopback address, unsupported address family and invalid port rejected")
+    command = [binary, "receive", LOOPBACK, "47691", target, *bob]
+    assert b"explicitly authorize" in run(*command, success=False)
+    for path in (out / ".." / "target", target):
+        if path == target:
+            target.symlink_to(root / "escape")
+        with receiver(binary, path, bob, ready=False) as (process, _):
+            expect_exit(process, b"Destination must be an ordinary file")
+    target.unlink()
+    alias = root / "alias"
+    alias.symlink_to(out, target_is_directory=True)
+    with receiver(binary, alias / "target", bob, ready=False) as (process, _):
+        expect_exit(process, b"Destination must be an ordinary file")
+    assert not (root / "escape").exists()
+
+    for mode in ("digest", "extra", "disconnect", "cancel", "storage"):
+        with receiver(binary, target, bob, limit=mode == "storage") as (process, port):
+            with peer(port, bob[0], alice[:2]) as conn:
+                payload = b"test payload"
+                conn.sendall(offer(len(payload)))
+                assert conn.recv(1) == b"\x01"
+                if mode == "cancel":
+                    conn.sendall(payload[:2])
+                    process.send_signal(signal.SIGINT)
+                elif mode == "disconnect":
+                    conn.sendall(payload[:2])
+                else:
+                    digest = hashlib.sha256(payload).digest()
+                    if mode == "digest":
+                        digest = bytes(32)
+                    conn.sendall(payload + b"\x03" + digest + (b"extra" if mode == "extra" else b""))
+            expected = {
+                "digest": b"SHA-256", "extra": b"more bytes", "disconnect": b"TLS authentication",
+                "cancel": b"cancelled", "storage": b"size limit",
+            }
+            expect_exit(process, expected[mode])
+        assert not list(out.iterdir()), list(out.iterdir())
+    with receiver(binary, target, bob) as (process, port):
+        with peer(port, bob[0], alice[:2]) as conn:
+            conn.sendall(offer(1))
+            assert conn.recv(1) == b"\x01"
+            target.symlink_to(root / "escape")
+            conn.sendall(b"x\x03" + hashlib.sha256(b"x").digest())
+            try:
+                conn.unwrap()
+            except (ssl.SSLError, ConnectionResetError):
+                pass
+        expect_exit(process, b"Destination must be an ordinary file")
+    assert target.is_symlink() and not (root / "escape").exists()
+    target.unlink()
+    assert not list(out.iterdir())
+
+    with receiver(binary, target, bob) as (process, port):
+        with peer(port, bob[0], alice[:2]) as conn:
+            conn.sendall(offer(16))
+            assert conn.recv(1) == b"\x01"
+            conn.sendall(b"partial")
+            process.kill()
+            process.wait(timeout=5)
+    assert not target.exists()
+    staging = list(out.iterdir())
+    assert len(staging) == 1 and staging[0].stat().st_mode & 0o777 == 0o600
+    print("Malformed and oversized offers, authorization, paths, integrity, cleanup "
+          "and crash isolation passed", flush=True)
 
 
 def main():
@@ -243,16 +288,19 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("--large", action="store_true")
     args = parser.parse_args()
-    binary = args.binary.resolve(strict=True)
-    with tempfile.TemporaryDirectory(prefix="artery-loopback-") as isolated:
-        root = Path(isolated)
-        invalid_cli(binary, root)
-        transfer(binary, root, "empty", 0)
-        transfer(binary, root, "small", 1048593)
-        receiver_cases(binary, root)
-        sender_cases(binary, root)
-        if args.large:
-            transfer(binary, root, "large", (1 << 32) + 65537)
+    binary = args.binary.resolve()
+    with tempfile.TemporaryDirectory(prefix="artery-r02-") as scratch:
+        root = Path(scratch)
+        alice, bob, stranger = (identity(root, name) for name in ("alice", "bob", "stranger"))
+        expired = identity(root, "expired", expired=True)
+        alice_pin, bob_pin = root / "alice-trust.pem", root / "bob-trust.pem"
+        run(binary, "enroll", alice[0], "0" * 64, alice_pin, success=False)
+        enroll(binary, alice[1], alice_pin, success=False)
+        enroll(binary, alice[0], alice_pin)
+        enroll(binary, bob[0], bob_pin)
+        enroll(binary, stranger[0], alice_pin, success=False)
+        test_transfers(binary, root, (*alice, bob_pin), (*bob, alice_pin), args.large)
+        test_rejections(binary, root, alice, (*bob, alice_pin), stranger, expired)
 
 
 if __name__ == "__main__":

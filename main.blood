@@ -7,9 +7,10 @@ priv layer TerminalProgress: transfer.Progress needs { std.sys.Stdio } {
 }
 
 priv fn usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Controlled plaintext prototype. Synthetic data and IPv4 loopback only.");
-    std.sys.Stdio.eprintln("Usage: artery send IP PORT SOURCE");
-    std.sys.Stdio.eprintln("       artery receive IP PORT DESTINATION --accept");
+    std.sys.Stdio.eprintln("Controlled mutual TLS prototype. Synthetic data and IPv4 loopback only.");
+    std.sys.Stdio.eprintln("Usage: artery send IP PORT SOURCE CERT KEY TRUST_RECORD");
+    std.sys.Stdio.eprintln("       artery enroll PEER_CERT VERIFIED_SHA256 TRUST_RECORD");
+    std.sys.Stdio.eprintln("       artery receive IP PORT DESTINATION CERT KEY TRUST_RECORD --accept [--skip|--overwrite]");
 }
 
 priv fn io_error(kind: std.sys.IoKind) -> str {
@@ -18,7 +19,11 @@ priv fn io_error(kind: std.sys.IoKind) -> str {
         .Exists => "Destination already exists.",
         .NotFound => "A required file or directory does not exist.",
         .Denied | .NotPermitted => "Permission denied.",
-        .Other { code } => "Transfer I/O failed (OS error ${code}).",
+        .Other { code } => {
+            if code == std.os.ENOSPC { "Destination storage is full." }
+            else if code == std.os.EFBIG { "Destination file exceeds the filesystem or process size limit." }
+            else { "Transfer I/O failed (OS error ${code})." }
+        },
         .BrokenPipe => "Peer closed the connection during a write.",
         _ => "Transfer I/O failed.",
     }
@@ -35,14 +40,44 @@ priv fn endpoint(ip: str, port_text: str) -> Option<std.sys.SocketAddr> {
     .Some(std.sys.SocketAddr.v4(addr, number.to_u16()))
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, transfer.Progress }
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, transfer.Progress, platform_tls.Linux }
     fails { transfer.Problem, std.sys.IoError } {
     if args.len() == 1u64 && args[0] == "--help" {
         usage();
         return 0u8
     };
-    let send = args.len() == 4u64 && args[0] == "send";
-    let receive = args.len() == 5u64 && args[0] == "receive" && args[4] == "--accept";
+    if args.len() == 4u64 && args[0] == "enroll" {
+        let cert = std.sys.Fs.read_regular_bounded_nofollow(args[1], 65536u64)?;
+        if platform_tls.Linux.validate_peer(cert) != 1i32 {
+            std.sys.Stdio.eprintln("Enrollment requires a single valid peer certificate.");
+            return 1u8
+        };
+        let hash = std.crypto.sha256(cert);
+        if std.enc.hex_32(hash) != args[2] {
+            std.sys.Stdio.eprintln("Peer certificate file does not match the verified SHA-256.");
+            return 1u8
+        };
+        let target = std.path.OsPath.from_str(args[3]);
+        let staging = std.sys.AtomicFile.create_os(target, 384u32)?;
+        let (temp, file) = std.sys.AtomicFile.into_parts(move staging);
+        defer { let _ = try std.sys.Fs.remove_os(temp); };
+        {
+            errdefer std.sys.Fs.close_quiet(move file);
+            std.sys.Fs.write_all(file, cert)?;
+        };
+        std.sys.Fs.close(move file)?;
+        std.sys.Fs.link_os(temp, target)?;
+        return 0u8
+    };
+    let send = args.len() == 7u64 && args[0] == "send";
+    let receive = (args.len() == 8u64 || args.len() == 9u64) && args[0] == "receive" && args[7] == "--accept";
+    let conflict: transfer.Collision = if receive && args.len() == 9u64 {
+        match args[8] {
+            "--skip" => .Skip,
+            "--overwrite" => .Overwrite,
+            _ => { usage(); return 1u8 },
+        }
+    } else { .Rename };
     if !send && !receive {
         usage();
         std.sys.Stdio.eprintln("A receiver must explicitly authorize one incoming transfer with --accept.");
@@ -52,22 +87,24 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net
         std.sys.Stdio.eprintln("Use a numeric IPv4 loopback address (127.0.0.0/8) and a port from 1 to 65535.");
         return 1u8
     };
+    if platform_tls.Linux.init() != 0i32 { fail transfer.Problem.TlsFailed };
+    let trusted = std.sys.Fs.read_regular_bounded_nofollow(args[6], 65536u64)?;
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?;
     defer { let _ = try std.sys.Signals.close(move watcher); };
     let count = if send {
-        transfer.send(addr, args[3], watcher)?
+        transfer.send(addr, args[3], args[4], args[5], trusted, watcher)?
     } else {
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1i32 })?;
         defer std.sys.Net.close_quiet(move listener);
         std.sys.Stdio.eprintln("Waiting for one authorized loopback transfer.");
-        transfer.receive(listener, args[3], watcher)?
+        transfer.receive(listener, args[3], conflict, args[4], args[5], trusted, watcher)?
     };
     std.sys.Stdio.eprintln("Transfer complete: ${count} bytes.");
     0u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, TerminalProgress } {
+    provide { std.sys.Host, std.os.Libc, TerminalProgress, platform_tls.Linux } {
         try {
             run(std.os.args())?
         } catch {
@@ -78,6 +115,10 @@ pub fn main() -> u8 {
             transfer.Problem.PeerClosed => report_error("Peer disconnected before the transfer completed."),
             transfer.Problem.UnexpectedReply => report_error("Peer returned an unexpected transfer status."),
             transfer.Problem.ExtraPayload => report_error("Peer sent more bytes than declared."),
+            transfer.Problem.TlsFailed => report_error("TLS authentication or encrypted I/O failed."),
+            transfer.Problem.IntegrityFailed => report_error("Received data did not match the SHA-256 digest."),
+            transfer.Problem.InvalidDestination => report_error("Destination must be an ordinary file path without symlinks or parent traversal."),
+            transfer.Problem.Skipped => report_error("Transfer skipped because the destination exists."),
             std.sys.IoError { kind, .. } => report_error(io_error(kind)),
         }
     }

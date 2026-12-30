@@ -4,12 +4,13 @@ pub const HEADER_SIZE: u64 = 12u64;
 pub const ACCEPTED: u8 = 1u8;
 pub const COMPLETE: u8 = 2u8;
 pub const FINISHED: u8 = 3u8;
+pub const SKIPPED: u8 = 4u8;
 
 // The last byte of the magic is the experimental wire version.
 pub fn encode(size: u64) -> std.bytes.Bytes {
     let header = std.bytes.Bytes.with_capacity(HEADER_SIZE);
     header.push_bytes(b"ART");
-    header.push_byte(1u8);
+    header.push_byte(2u8);
     header.push_u64_be(size);
     header
 }
@@ -18,14 +19,14 @@ pub fn decode(header: [u8]) -> Option<u64> {
     if header.len() != HEADER_SIZE {
         return .None
     };
-    if header[0] != 65u8 || header[1] != 82u8 || header[2] != 84u8 || header[3] != 1u8 {
+    if header[0] != 65u8 || header[1] != 82u8 || header[2] != 84u8 || header[3] != 2u8 {
         return .None
     };
     let reader = std.bytes.Reader.new(header[4..]);
     reader.u64_be()
 }
 
-test "version one preserves 64-bit lengths" {
+test "version two preserves 64-bit lengths" {
     let header = encode(4294967297u64);
     assert header.len() == HEADER_SIZE;
     assert decode(header) == .Some(4294967297u64);
@@ -33,6 +34,6 @@ test "version one preserves 64-bit lengths" {
 
 test "reject invalid signatures, versions, and lengths" {
     assert decode(b"XXX\x01\x00\x00\x00\x00\x00\x00\x00\x00") == .None;
-    assert decode(b"ART\x02\x00\x00\x00\x00\x00\x00\x00\x00") == .None;
+    assert decode(b"ART\x01\x00\x00\x00\x00\x00\x00\x00\x00") == .None;
     assert decode(b"ART") == .None;
 }

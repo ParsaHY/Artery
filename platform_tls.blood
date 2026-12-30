@@ -1,0 +1,15 @@
+namespace artery.platform_tls
+
+@repr(transparent)
+pub struct Session { priv raw: u64 }
+
+pub extern service Linux {
+    fn init() -> i32 = "artery_tls_init"
+    fn validate_peer(data: [u8]) -> i32 = "artery_tls_validate_peer"
+    fn open(fd: i32, server: u32, cert: [u8], key: [u8], trusted: [u8]) -> Option<Session> = "artery_tls_open"
+    fn handshake(session: Session) -> i32 = "artery_tls_handshake"
+    fn read(session: Session, mut out: [u8]) -> i32 = "artery_tls_read"
+    fn write(session: Session, data: [u8]) -> i32 = "artery_tls_write"
+    fn shutdown(session: Session, send_only: u32) -> i32 = "artery_tls_shutdown"
+    fn free(session: Session) = "artery_tls_free"
+}
