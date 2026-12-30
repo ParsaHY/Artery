@@ -1,0 +1,51 @@
+# Private project documents
+/AGENTS.md
+/VISION.md
+/HANDOFF.md
+/BLOOD_FEASIBILITY.md
+/SRS.md
+/ARCHITECTURE.md
+/ROADMAP.md
+/docs/ROADMAP.md
+/docs/specs/VISION.md
+/docs/specs/SRS.md
+/docs/specs/ARCHITECTURE.md
+/docs/private/
+/planning/
+
+# Blood caches and build output
+.blood/
+.cache/
+/build/
+/dist/
+/target/
+/artery
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.exp
+*.o
+*.obj
+*.pdb
+
+# Local state, transfer data, and temporary files
+/.local/
+/state/
+/transfer-data/
+/test-output/
+/tmp/
+*.tmp
+*.swp
+*.log
+
+# Keys and local secrets
+/keys/
+*.key
+*.pem
+*.p12
+*.pfx
+.env
+.env.local
