@@ -2,10 +2,12 @@ namespace artery.transfer
 
 pub const BUFFER_SIZE: u64 = 262144u64;
 const IDLE_NS: u64 = 10000000000u64;
-const PROGRESS_STEP: u64 = 67108864u64;
+const PROGRESS_INTERVAL_NS: u64 = 250000000u64;
+const NS_PER_SECOND: f64 = 1000000000.0;
 
 pub service Progress {
-    fn update(done: u64, total: u64);
+    fn update(done: u64, total: u64, bytes_per_second: f64);
+    fn verifying(total: u64);
 }
 
 pub enum Problem {
@@ -150,10 +152,18 @@ priv fn reply(fd: std.os.Fd, session: artery.platform_tls.Session, mut buffer: s
     write_socket(fd, session, buffer, watcher)?
 }
 
-priv fn progress(before: u64, after: u64, total: u64) needs { Progress } {
-    if after < total && after / PROGRESS_STEP != before / PROGRESS_STEP {
-        Progress.update(after, total)
-    }
+priv struct ProgressSample {
+    time: u64,
+    bytes: u64,
+}
+
+priv fn progress(sample: ProgressSample, done: u64, total: u64) -> ProgressSample needs { Progress } {
+    let now = std.perf.now_ns();
+    let elapsed = now - sample.time;
+    if elapsed < PROGRESS_INTERVAL_NS || done == total { return sample };
+    let rate = (done - sample.bytes).to_f64() * NS_PER_SECOND / elapsed.to_f64();
+    Progress.update(done, total, rate);
+    ProgressSample { time: now, bytes: done }
 }
 
 pub fn send(addr: std.sys.SocketAddr, path: str, cert: str, key: str, trusted: [u8], watcher: std.sys.SignalWatcher) -> u64
@@ -180,7 +190,8 @@ pub fn send(addr: std.sys.SocketAddr, path: str, cert: str, key: str, trusted: [
 
     let buffer = std.bytes.Bytes.with_capacity(BUFFER_SIZE);
     expect_reply(peer, session, mut buffer, artery.protocol.ACCEPTED, watcher)?;
-    Progress.update(0u64, source.len);
+    Progress.update(0u64, source.len, 0.0);
+    let sample = ProgressSample { time: std.perf.now_ns(), bytes: 0u64 };
     let hash = std.crypto.Sha256.new();
     let sent = 0u64;
     while sent < source.len {
@@ -192,9 +203,10 @@ pub fn send(addr: std.sys.SocketAddr, path: str, cert: str, key: str, trusted: [
         };
         std.crypto.Sha256.update(mut hash, buffer);
         write_socket(peer, session, buffer, watcher)?;
-        progress(sent, sent + count, source.len);
         sent = sent + count;
+        sample = progress(sample, sent, source.len);
     };
+    Progress.verifying(sent);
     let final_stat = std.sys.Fs.stat_fd(file)?;
     if final_stat.len != source.len || final_stat.modified != source.modified || final_stat.changed != source.changed {
         fail Problem.SourceChanged
@@ -313,7 +325,8 @@ pub fn receive(listener: std.os.Fd, path: str, conflict: Collision, cert: str, k
     {
         errdefer std.sys.Fs.close_quiet(move file);
         reply(peer, session, mut buffer, artery.protocol.ACCEPTED, watcher)?;
-        Progress.update(0u64, total);
+        Progress.update(0u64, total, 0.0);
+        let sample = ProgressSample { time: std.perf.now_ns(), bytes: 0u64 };
         let hash = std.crypto.Sha256.new();
         let received = 0u64;
         while received < total {
@@ -322,9 +335,10 @@ pub fn receive(listener: std.os.Fd, path: str, conflict: Collision, cert: str, k
             if count == 0u64 { fail Problem.PeerClosed };
             std.crypto.Sha256.update(mut hash, buffer);
             std.sys.Fs.write_all(file, buffer)?;
-            progress(received, received + count, total);
             received = received + count;
+            sample = progress(sample, received, total);
         };
+        Progress.verifying(received);
         expect_reply(peer, session, mut buffer, artery.protocol.FINISHED, watcher)?;
         read_exact(peer, session, mut buffer, 32u64, watcher)?;
         let digest = std.crypto.Sha256.finish(mut hash);

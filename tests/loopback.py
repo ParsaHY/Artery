@@ -57,6 +57,7 @@ def short_file_limit():
 def expect_exit(process, message, status=1, timeout=180):
     _, stderr = process.communicate(timeout=timeout)
     assert process.returncode == status and message in stderr, stderr
+    return stderr
 
 
 @contextlib.contextmanager
@@ -148,8 +149,14 @@ def test_transfers(binary, root, alice, bob, large):
                 stream.seek(size - 1)
                 stream.write(b"x")
         with receiver(binary, destination, listener) as (process, port):
-            run(binary, "send", LOOPBACK, str(port), source, *sender)
-            expect_exit(process, b"Transfer complete", status=0)
+            sender_output = run(binary, "send", LOOPBACK, str(port), source, *sender)
+            receiver_output = expect_exit(process, b"Transfer complete", status=0)
+        for output in (sender_output, receiver_output):
+            initial_percent = 0 if size else 100
+            initial = f"Transferring: 0/{size} bytes ({initial_percent}%), speed and ETA unknown".encode()
+            verifying = f"Verifying: {size}/{size} bytes (100%)".encode()
+            completed = f"Transfer complete: {size} bytes.".encode()
+            assert output.index(initial) < output.index(verifying) < output.index(completed), output
         assert destination.stat().st_size == size
         assert destination.stat().st_mode & 0o777 == 0o600
         assert sha256(destination) == sha256(source)

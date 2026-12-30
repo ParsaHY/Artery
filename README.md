@@ -83,6 +83,11 @@ seconds:
 sha256sum "$scratch/source.bin" "$scratch/received.bin"
 ```
 
+Both terminals show bytes and percentage, with speed and estimated time
+remaining once a sample is available. Verification starts after the payload
+has streamed. The completion message follows integrity verification and
+publication.
+
 The receiver chooses the destination locally. On collision, it tries suffixes
 `.1` through `.100` by default. Append `--skip` to decline collisions or
 `--overwrite` to authorize replacement of an ordinary file. The received

@@ -1,8 +1,21 @@
 namespace artery
 
 priv layer TerminalProgress: transfer.Progress needs { std.sys.Stdio } {
-    fn update(done: u64, total: u64) {
-        std.sys.Stdio.eprintln("${done}/${total} bytes streamed");
+    fn update(done: u64, total: u64, bytes_per_second: f64) {
+        let percentage = if total == 0u64 { 100u64 } else {
+            (100.0 * (done.to_f64() / total.to_f64())).to_u64()
+        };
+        if bytes_per_second >= 1.0 {
+            let rate = bytes_per_second.to_u64();
+            let seconds = ((total - done).to_f64() / bytes_per_second).to_u64();
+            std.sys.Stdio.eprintln("Transferring: ${done}/${total} bytes (${percentage}%), ${rate} B/s, ETA ~${seconds} s");
+        } else {
+            std.sys.Stdio.eprintln("Transferring: ${done}/${total} bytes (${percentage}%), speed and ETA unknown");
+        }
+    }
+
+    fn verifying(total: u64) {
+        std.sys.Stdio.eprintln("Verifying: ${total}/${total} bytes (100%)");
     }
 }
 
