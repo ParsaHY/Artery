@@ -14,14 +14,32 @@ priv layer TerminalProgress: transfer.Progress needs { std.sys.Stdio } {
         }
     }
 
+    fn file_offer(index: u64, name: str, size: u64) {
+        let display = std.text.escape_term_hazards(name);
+        std.sys.Stdio.eprintln("File ${index}: ${display} (${size} bytes)");
+    }
+
+    fn file_result(index: u64, status: u8) {
+        let result = if status == protocol.COMPLETE { "completed" } else { "skipped" };
+        std.sys.Stdio.eprintln("File ${index}: ${result}.");
+    }
+
+    fn prompt(count: u64) {
+        std.sys.Stdio.eprintln("Authenticated offer for ${count} files. Enter yes to accept or press Enter to reject within 10 seconds.");
+    }
+
     fn verifying(total: u64) {
         std.sys.Stdio.eprintln("Verifying: ${total}/${total} bytes (100%)");
     }
 }
 
 priv fn usage() needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("Controlled mutual TLS prototype. Synthetic data and IPv4 loopback only.");
-    std.sys.Stdio.eprintln("Usage: artery send IP PORT SOURCE CERT KEY TRUST_RECORD");
+    std.sys.Stdio.eprintln("Controlled mutual TLS prototype. Use synthetic data on an isolated network.");
+    std.sys.Stdio.eprintln("Usage: artery discover");
+    std.sys.Stdio.eprintln("       artery clear-diagnostics");
+    std.sys.Stdio.eprintln("       artery send IP PORT SOURCE CERT KEY TRUST_RECORD");
+    std.sys.Stdio.eprintln("       artery send-batch IP PORT CERT KEY TRUST_RECORD SOURCE [SOURCE ...]");
+    std.sys.Stdio.eprintln("       artery receive-batch BIND_IP PORT DIRECTORY|--default CERT KEY TRUST_RECORD [--skip|--overwrite] [--name NAME]");
     std.sys.Stdio.eprintln("       artery enroll PEER_CERT VERIFIED_SHA256 TRUST_RECORD");
     std.sys.Stdio.eprintln("       artery receive IP PORT DESTINATION CERT KEY TRUST_RECORD --accept [--skip|--overwrite]");
 }
@@ -42,21 +60,46 @@ priv fn io_error(kind: std.sys.IoKind) -> str {
     }
 }
 
-priv fn endpoint(ip: str, port_text: str) -> Option<std.sys.SocketAddr> {
+priv fn endpoint(ip: str, port_text: str, loopback_only: bool) -> Option<std.sys.SocketAddr> {
     let octets = (try std.sys.Ipv4Addr.parse(ip)).ok();
     let .Some(addr) = octets else { return .None };
     let port = (try std.num.parse_u64(port_text)).ok();
     let .Some(number) = port else { return .None };
-    if addr.octets()[0] != 127u8 || number == 0u64 || number > 65535u64 {
+    if (loopback_only && addr.octets()[0] != 127u8) || addr.octets()[0] == 0u8 ||
+        addr.octets()[0] >= 224u8 || number == 0u64 || number > 65535u64 {
         return .None
     };
     .Some(std.sys.SocketAddr.v4(addr, number.to_u16()))
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, transfer.Progress, platform_tls.Linux }
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, transfer.Progress, platform_tls.Linux, platform_discovery.Linux, std.sys.Env }
     fails { transfer.Problem, std.sys.IoError } {
     if args.len() == 1u64 && args[0] == "--help" {
         usage();
+        return 0u8
+    };
+    if args.len() == 1u64 && args[0] == "clear-diagnostics" {
+        let .Some(path) = (try std.os.env("ARTERY_DIAGNOSTICS_DIR")).ok() else {
+            return report_error("Set ARTERY_DIAGNOSTICS_DIR to the owner-only diagnostics directory.")
+        };
+        return try {
+            diagnostic(path, .None)?;
+            0u8
+        } catch {
+            _ => report_error("Could not clear the local diagnostic record."),
+        }
+    };
+    if args.len() == 1u64 && args[0] == "discover" {
+        let output = std.bytes.Bytes.with_capacity(8192u64);
+        output.resize(8192u64, 0u8);
+        let length = platform_discovery.Linux.scan(mut output.slice_mut(0u64, 8192u64));
+        if length < 0i32 { return report_error("Avahi discovery is unavailable. Use a manual IP address and port.") };
+        if length == 0i32 {
+            std.sys.Stdio.eprintln("No Artery peers found. Use a manual IP address and port.");
+        } else {
+            std.sys.Stdio.eprintln("Discovered peers (verify identity independently):");
+            std.sys.Stdio.eprintln(std.text.from_utf8_lossy(output.view_range(0u64, length.to_u64())));
+        };
         return 0u8
     };
     if args.len() == 4u64 && args[0] == "enroll" {
@@ -82,6 +125,9 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net
         std.sys.Fs.link_os(temp, target)?;
         return 0u8
     };
+    if args.len() > 0u64 && (args[0] == "send-batch" || args[0] == "receive-batch") {
+        return run_batch(args)?
+    };
     let send = args.len() == 7u64 && args[0] == "send";
     let receive = (args.len() == 8u64 || args.len() == 9u64) && args[0] == "receive" && args[7] == "--accept";
     let conflict: transfer.Collision = if receive && args.len() == 9u64 {
@@ -96,7 +142,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net
         std.sys.Stdio.eprintln("A receiver must explicitly authorize one incoming transfer with --accept.");
         return 1u8
     };
-    let .Some(addr) = endpoint(args[1], args[2]) else {
+    let .Some(addr) = endpoint(args[1], args[2], true) else {
         std.sys.Stdio.eprintln("Use a numeric IPv4 loopback address (127.0.0.0/8) and a port from 1 to 65535.");
         return 1u8
     };
@@ -116,10 +162,82 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net
     0u8
 }
 
+priv fn run_batch(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, transfer.Progress, platform_tls.Linux, platform_discovery.Linux, std.sys.Env }
+    fails { transfer.Problem, std.sys.IoError } {
+    let send = args[0] == "send-batch";
+    if (send && args.len() < 7u64) || (!send && (args.len() < 7u64 || args.len() > 10u64)) {
+        usage();
+        return 1u8
+    };
+    let .Some(addr) = endpoint(args[1], args[2], false) else {
+        return report_error("Use an explicit unicast IPv4 address and a port from 1 to 65535.")
+    };
+    let conflict: transfer.Collision = .Rename;
+    let name = (try std.os.env("ARTERY_DEVICE_NAME")).ok();
+    if !send {
+        let index = 7u64;
+        if index < args.len() && args[index] != "--name" {
+            conflict = match args[index] {
+                "--skip" => .Skip,
+                "--overwrite" => .Overwrite,
+                _ => { usage(); return 1u8 },
+            };
+            index = index + 1u64;
+        };
+        if index < args.len() {
+            if args.len() != index + 2u64 || args[index] != "--name" {
+                usage();
+                return 1u8
+            };
+            name = .Some(args[index + 1u64].clone());
+        };
+    };
+    if platform_tls.Linux.init() != 0i32 { fail transfer.Problem.TlsFailed };
+    let trusted = std.sys.Fs.read_regular_bounded_nofollow(args[if send { 5u64 } else { 6u64 }], 65536u64)?;
+    let directory = if !send && args[3] == "--default" {
+        let .Some(path) = (try std.os.env("ARTERY_DOWNLOAD_DIR")).ok() else {
+            return report_error("Set ARTERY_DOWNLOAD_DIR or supply a destination directory.")
+        };
+        if path == "" { return report_error("ARTERY_DOWNLOAD_DIR is empty.") };
+        path
+    } else { args[3].clone() };
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?;
+    defer { let _ = try std.sys.Signals.close(move watcher); };
+    let outcome = if send {
+        let paths: Vec<str> = Vec.new();
+        let index = 6u64;
+        while index < args.len() {
+            paths.push(args[index].clone());
+            index = index + 1u64;
+        };
+        transfer.send_batch(addr, paths, args[3], args[4], trusted, watcher)?
+    } else {
+        let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1i32 })?;
+        defer std.sys.Net.close_quiet(move listener);
+        let registration: Option<platform_discovery.Registration> = if name is .Some(label) {
+            let port = (try std.num.parse_u64(args[2])).ok().unwrap_or(0u64);
+            let result = platform_discovery.Linux.publish(std.text.into_bytes(args[1].clone()), std.text.into_bytes(label), port.to_u32());
+            if result.is_none() {
+                std.sys.Stdio.eprintln("Could not advertise on the selected interface. Use a manual IP address and port.");
+            };
+            result
+        } else { .None };
+        defer {
+            if registration is .Some(active) { platform_discovery.Linux.close(active) };
+        };
+        std.sys.Stdio.eprintln("Waiting for one authenticated batch.");
+        transfer.receive_batch(listener, directory, conflict, args[4], args[5], trusted, watcher)?
+    };
+    std.sys.Stdio.eprintln("Batch complete: ${outcome.completed} completed, ${outcome.skipped} skipped.");
+    0u8
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, TerminalProgress, platform_tls.Linux } {
-        try {
-            run(std.os.args())?
+    provide { std.sys.Host, std.os.Libc, TerminalProgress, platform_tls.Linux, platform_discovery.Linux } {
+        let args = std.os.args();
+        let status = try {
+            run(args)?
         } catch {
             transfer.Problem.Cancelled => report_error("Transfer cancelled."),
             transfer.Problem.InvalidOffer => report_error("Invalid transfer signature, version or length."),
@@ -131,10 +249,60 @@ pub fn main() -> u8 {
             transfer.Problem.TlsFailed => report_error("TLS authentication or encrypted I/O failed."),
             transfer.Problem.IntegrityFailed => report_error("Received data did not match the SHA-256 digest."),
             transfer.Problem.InvalidDestination => report_error("Destination must be an ordinary file path without symlinks or parent traversal."),
+            transfer.Problem.Rejected => report_error("The receiver declined the offer."),
             transfer.Problem.Skipped => report_error("Transfer skipped because the destination exists."),
             std.sys.IoError { kind, .. } => report_error(io_error(kind)),
-        }
+        };
+        if args.len() > 0u64 && args[0] != "clear-diagnostics" {
+            if (try std.os.env("ARTERY_DIAGNOSTICS_DIR")).ok() is .Some(path) {
+                let operation = match args[0] {
+                    "send" | "send-batch" => "send",
+                    "receive" | "receive-batch" => "receive",
+                    "discover" => "discover",
+                    "enroll" => "enroll",
+                    _ => "cli",
+                };
+                let result = if status == 0u8 { "ok" } else { "failed" };
+                try {
+                    diagnostic(path, .Some("${operation} ${result}\n"))?
+                } catch {
+                    _ => { std.sys.Stdio.eprintln("Could not save the local diagnostic record."); },
+                };
+            };
+        };
+        status
     }
+}
+
+// Retain only the latest operation result when explicitly configured.
+priv fn diagnostic(path: str, entry: Option<str>) needs { std.sys.Fs, std.os.Libc }
+    fails { std.os.Errno, std.sys.IoError, transfer.Problem } {
+    if path == "" { fail transfer.Problem.InvalidDestination };
+    let directory = transfer.open_directory(path)?;
+    defer std.os.DirFd.close_quiet(move directory);
+    let fd = directory.raw_fd();
+    let anchored = "/proc/self/fd/${fd}";
+    let info = std.sys.Fs.stat(anchored)?;
+    if info.mode & 63u16 != 0u16 { fail transfer.Problem.InvalidDestination };
+    let record = "${anchored}/artery-last-operation";
+    if entry is .Some(line) {
+        let target = std.path.OsPath.from_str(record);
+        let staging = std.sys.AtomicFile.create_os(target, 384u32)?;
+        let (temp, file) = std.sys.AtomicFile.into_parts(move staging);
+        defer { let _ = try std.sys.Fs.remove_os(temp); };
+        {
+            errdefer std.sys.Fs.close_quiet(move file);
+            std.sys.Fs.write_all(file, std.text.into_bytes(line.clone()))?;
+        };
+        std.sys.Fs.close(move file)?;
+        std.sys.Fs.rename_os(temp, target)?;
+    } else {
+        try {
+            std.sys.Fs.remove(record)?
+        } catch {
+            e => if !(e.kind is .NotFound) { fail e },
+        };
+    };
 }
 
 priv fn report_error(message: str) -> u8 needs { std.sys.Stdio } {

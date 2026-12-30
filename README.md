@@ -1,16 +1,18 @@
 # Artery
 
 Artery is a local-first file-sharing application in development. Its Linux CLI
-prototype transfers one ordinary file over IPv4 loopback using mutually
-authenticated TLS 1.3. Use synthetic data in a private scratch directory.
+prototype offers version 3 batch transfers using mutually authenticated TLS 1.3
+and IPv4. Use synthetic data and an isolated network. Controlled WSL2 loopback
+is the current verified environment. VMware and physical LAN validation are pending.
 
 ## Development setup
 
-Use Blood 0.0.28, a C compiler, and the OpenSSL 3 development headers and
-libraries for the Linux host. The reference build is x86-64 Ubuntu 24.04 under
+Use Blood 0.0.28, a C compiler, and the OpenSSL 3 and Avahi client development
+headers and libraries for the Linux host. The reference build is x86-64 Ubuntu 24.04 under
 WSL2 with OpenSSL 3.0.13. OpenSSL versions and package names depend on the host.
-On Ubuntu, the development package is `libssl-dev`. The CLI dynamically links
-OpenSSL's TLS and crypto libraries. The integration suite also uses the
+On Ubuntu, install `libssl-dev` and `libavahi-client-dev` for builds.
+An active `avahi-daemon` is needed for discovery. Manual IPv4 connections work
+without the daemon. The CLI dynamically links OpenSSL and Avahi client libraries. The integration suite also uses the
 `openssl` command and Python 3.11 or newer.
 
 Verify the Blood installation and build from the repository root:
@@ -62,7 +64,55 @@ commands. Keep keys on their respective devices. If a certificate expires or
 changes, explicitly verify and enroll the replacement into a new trust
 record. Stop using a record to revoke it for future sessions.
 
-## Transfer a file
+## Offer a batch
+
+Enroll both identities first. On the receiver, set an explicit bind address and
+an existing destination directory. On loopback you can reuse the scratch
+identities above. On an isolated LAN, keep each key on its own device and use the
+receiver's IPv4 address in both commands.
+
+```sh
+mkdir "$scratch/downloads"
+./build/artery receive-batch 127.0.0.1 47691 "$scratch/downloads" \
+    "$scratch/bob.pem" "$scratch/bob.key" "$scratch/alice-trusted.pem"
+```
+
+In a second terminal, from the same working directory and with the same scratch
+path, offer up to 128 ordinary files. Start the sender within ten seconds of the
+receiver becoming ready.
+
+```sh
+printf 'first\n' > "$scratch/first.txt"
+: > "$scratch/empty.txt"
+./build/artery send-batch 127.0.0.1 47691 \
+    "$scratch/alice.pem" "$scratch/alice.key" "$scratch/bob-trusted.pem" \
+    "$scratch/first.txt" "$scratch/empty.txt"
+```
+
+The receiver displays the authenticated offer before opening any destination
+file for writing. Enter `yes` within ten seconds to accept or press Enter to
+reject. The receiver preserves valid UTF-8 filenames, with numbered renames on
+collision by default. Add `--skip` or `--overwrite` to apply that decision to the
+batch. Previously verified and published files remain if a later file fails.
+An interrupted transfer can be started again manually. A restart offers the
+whole batch.
+
+Set `ARTERY_DOWNLOAD_DIR` and pass `--default` in place of the explicit
+directory to use a configured download location. For discovery on an isolated
+LAN, add `--name NAME` to the receiver or set `ARTERY_DEVICE_NAME`. On the
+sender run `artery discover` and use the reported address and port. Discovery
+is a two-second snapshot of compatible IPv4 receivers and its labels are
+unverified. Use the manual address and port if no receiver appears. Both
+methods require the same verified trust records. Advertisement is scoped to
+the interface matching the bind address and ends when the receiver exits.
+
+To retain one redacted result locally, set `ARTERY_DIAGNOSTICS_DIR` to a
+dedicated owner-only directory. The record contains only the operation category
+and its exit outcome. Each operation replaces the previous record. Leave the
+variable unset for zero retention. Run `artery clear-diagnostics` with the
+variable set to remove the record.
+
+## Transfer a file with the version 2 loopback prototype
 
 Create a synthetic file and start the one-shot receiver as Bob. Reserve the
 destination directory for the local operator and use a filesystem with

@@ -5,14 +5,15 @@ Package {
     toolchain: "0.0.28"
     ffi: Ffi {
         symbols: [
+            "artery_discovery_publish", "artery_discovery_close", "artery_discovery_scan",
             "artery_tls_init", "artery_tls_open", "artery_tls_handshake",
             "artery_tls_validate_peer",
             "artery_tls_read", "artery_tls_write", "artery_tls_shutdown", "artery_tls_free",
         ]
         linux: Link {
-            c_sources: ["platform/linux/tls.c"]
+            c_sources: ["platform/linux/tls.c", "platform/linux/discovery.c"]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-Werror"]
-            libs: ["ssl", "crypto"]
+            libs: ["ssl", "crypto", "avahi-client", "avahi-common"]
         }
     }
 }

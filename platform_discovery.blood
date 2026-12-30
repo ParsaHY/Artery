@@ -1,0 +1,10 @@
+namespace artery.platform_discovery
+
+@repr(transparent)
+pub struct Registration { priv raw: u64 }
+
+pub extern service Linux {
+    fn publish(ip: [u8], name: [u8], port: u32) -> Option<Registration> = "artery_discovery_publish"
+    fn close(registration: Registration) = "artery_discovery_close"
+    fn scan(mut output: [u8]) -> i32 = "artery_discovery_scan"
+}

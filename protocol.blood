@@ -37,3 +37,37 @@ test "reject invalid signatures, versions, and lengths" {
     assert decode(b"ART\x01\x00\x00\x00\x00\x00\x00\x00\x00") == .None;
     assert decode(b"ART") == .None;
 }
+
+// Version 3 starts with a complete bounded manifest followed by ordered files.
+// Manifest positions identify files for the lifetime of this TLS session.
+pub const MAX_FILES: u64 = 128u64;
+pub const MAX_NAME: u64 = 255u64;
+pub const BATCH_HEADER_SIZE: u64 = 6u64;
+pub const FILE_HEADER_SIZE: u64 = 10u64;
+pub const MAX_FILE_SIZE: u64 = 9223372036854775807u64;
+pub const REJECTED: u8 = 5u8;
+
+pub fn batch_header(count: u64) -> std.bytes.Bytes {
+    let header = std.bytes.Bytes.with_capacity(BATCH_HEADER_SIZE);
+    header.push_bytes(b"ART\x03");
+    header.push_u16_be(count.to_u16());
+    header
+}
+
+pub fn batch_count(header: [u8]) -> Option<u64> {
+    if header.len() != BATCH_HEADER_SIZE { return .None };
+    if header[..4] != b"ART\x03" { return .None };
+    let count = std.bytes.load_u16_be(header[4..], 0u64).to_u64();
+    if count == 0u64 || count > MAX_FILES { return .None };
+    .Some(count)
+}
+
+pub fn valid_name(name: [u8]) -> bool {
+    if name.len() == 0u64 || name.len() > MAX_NAME || name == b"." || name == b".." {
+        return false
+    };
+    for byte in name {
+        if byte < 32u8 || byte == 127u8 || byte == 47u8 || byte == 92u8 { return false };
+    };
+    std.bytes.is_valid_utf8(name)
+}

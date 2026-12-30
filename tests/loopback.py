@@ -3,6 +3,7 @@
 import argparse
 import contextlib
 import hashlib
+import os
 import resource
 import select
 import signal
@@ -290,6 +291,90 @@ def test_rejections(binary, root, alice, bob, stranger, expired):
           "and crash isolation passed", flush=True)
 
 
+@contextlib.contextmanager
+def batch_receiver(binary, destination, credentials, *options, env=None):
+    with socket.socket() as reserve:
+        reserve.bind((LOOPBACK, 0))
+        port = reserve.getsockname()[1]
+    command = [binary, "receive-batch", LOOPBACK, str(port), destination,
+               *credentials, *options]
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE, env=env) as process:
+        try:
+            assert select.select([process.stderr], [], [], 5)[0], "Batch readiness timed out"
+            assert process.stderr.readline() == b"Waiting for one authenticated batch.\n"
+            yield process, port
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+
+def test_batches(binary, root, alice, bob, large):
+    source = root / "batch-source"
+    destination = root / "batch-destination"
+    source.mkdir()
+    destination.mkdir()
+    empty = source / "empty"
+    payload = source / "café.bin"
+    empty.touch()
+    if large:
+        with payload.open("wb") as stream:
+            stream.seek(4295032832)
+            stream.write(b"x")
+    else:
+        payload.write_bytes(b"batch payload" * 20000)
+
+    diagnostics = root / "diagnostics"
+    diagnostics.mkdir(mode=0o700)
+    env = {**os.environ, "ARTERY_DOWNLOAD_DIR": str(destination),
+           "ARTERY_DIAGNOSTICS_DIR": str(diagnostics)}
+    record = diagnostics / "artery-last-operation"
+
+    for answer, flags, expected in ((b"no\n", (), None),
+                                     (b"yes\n", (), b"2 completed, 0 skipped"),
+                                     (b"yes\n", ("--skip",), b"0 completed, 2 skipped")):
+        with batch_receiver(binary, "--default", bob, *flags, env=env) as (receiver_process, port):
+            command = [binary, "send-batch", LOOPBACK, str(port), *alice, empty, payload]
+            with subprocess.Popen(command, stderr=subprocess.PIPE) as sender_process:
+                _, receiver_output = receiver_process.communicate(answer, timeout=20)
+                _, sender_output = sender_process.communicate(timeout=20)
+            assert b"Authenticated offer for 2 files" in receiver_output, receiver_output
+            assert record.read_bytes() == (b"receive ok\n" if expected else b"receive failed\n")
+            assert record.stat().st_mode & 0o777 == 0o600
+            if expected is None:
+                assert receiver_process.returncode == sender_process.returncode == 1
+                assert b"declined the offer" in sender_output, sender_output
+                assert not list(destination.iterdir())
+            else:
+                assert receiver_process.returncode == sender_process.returncode == 0, (receiver_output, sender_output)
+                assert expected in receiver_output and expected in sender_output
+                for file in (empty, payload):
+                    assert sha256(destination / file.name) == sha256(file)
+    for invalid in (b"ART\x02\x00\x01", b"ART\x03\x00\x81",
+                    b"ART\x03\x00\x01" + struct.pack(">QH", 1, 2) + b".."):
+        with batch_receiver(binary, destination, bob) as (process, port):
+            with peer(port, bob[0], alice[:2]) as conn:
+                conn.sendall(invalid)
+                error = expect_exit(process, b"Invalid transfer")
+                assert b"Authenticated offer" not in error
+    with batch_receiver(binary, destination, bob) as (process, port):
+        with peer(port, bob[0], alice[:2]) as conn:
+            name = b"corrupt"
+            conn.sendall(b"ART\x03\x00\x01" + struct.pack(">QH", 1, len(name)) + name)
+            process.stdin.write(b"yes\n")
+            process.stdin.flush()
+            assert conn.recv(1) == b"\x01"
+            assert conn.recv(1) == b"\x01"
+            conn.sendall(b"x\x03" + bytes(32))
+            expect_exit(process, b"did not match the SHA-256 digest")
+        assert not (destination / "corrupt").exists()
+    subprocess.run([binary, "clear-diagnostics"], env=env, capture_output=True, check=True)
+    assert not record.exists()
+    assert sorted(file.name for file in destination.iterdir()) == sorted([empty.name, payload.name])
+    print("Batch approval, rejection, file integrity, collisions, malformed manifests, "
+          "default directory and diagnostic deletion passed", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
@@ -307,6 +392,7 @@ def main():
         enroll(binary, bob[0], bob_pin)
         enroll(binary, stranger[0], alice_pin, success=False)
         test_transfers(binary, root, (*alice, bob_pin), (*bob, alice_pin), args.large)
+        test_batches(binary, root, (*alice, bob_pin), (*bob, alice_pin), args.large)
         test_rejections(binary, root, alice, (*bob, alice_pin), stranger, expired)
 
 

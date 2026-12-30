@@ -8,6 +8,9 @@ const NS_PER_SECOND: f64 = 1000000000.0;
 pub service Progress {
     fn update(done: u64, total: u64, bytes_per_second: f64);
     fn verifying(total: u64);
+    fn file_offer(index: u64, name: str, size: u64);
+    fn file_result(index: u64, status: u8);
+    fn prompt(count: u64);
 }
 
 pub enum Problem {
@@ -22,6 +25,7 @@ pub enum Problem {
     IntegrityFailed,
     InvalidDestination,
     Skipped,
+    Rejected,
 }
 
 priv fn cancelled(watcher: std.sys.SignalWatcher)
@@ -32,14 +36,14 @@ priv fn cancelled(watcher: std.sys.SignalWatcher)
 }
 
 // The socket stays nonblocking. Short poll slices let the CLI cancel without a worker.
-priv fn wait_ready(fd: std.os.Fd, events: i16, started: u64, watcher: std.sys.SignalWatcher)
+priv fn wait_ready(fd: i32, events: i16, started: u64, timeout: u64, watcher: std.sys.SignalWatcher)
     needs { std.sys.Signals, std.os.Libc } fails { Problem, std.sys.IoError } {
     loop {
         cancelled(watcher)?;
-        if std.perf.now_ns() - started >= IDLE_NS {
+        if std.perf.now_ns() - started >= timeout {
             fail std.sys.io(.TimedOut, "")
         };
-        let result = std.os.term_poll(fd.borrow().raw_fd(), events, 100i32);
+        let result = std.os.term_poll(fd, events, 100i32);
         if result > 0i32 {
             return
         };
@@ -49,12 +53,12 @@ priv fn wait_ready(fd: std.os.Fd, events: i16, started: u64, watcher: std.sys.Si
     }
 }
 
-priv fn wait_tls(fd: std.os.Fd, result: i32, started: u64, watcher: std.sys.SignalWatcher)
+priv fn wait_tls(fd: std.os.Fd, result: i32, started: u64, timeout: u64, watcher: std.sys.SignalWatcher)
     needs { std.sys.Signals, std.os.Libc } fails { Problem, std.sys.IoError } {
     if result == -2i32 {
-        wait_ready(fd, std.os.POLLIN, started, watcher)?;
+        wait_ready(fd.borrow().raw_fd(), std.os.POLLIN, started, timeout, watcher)?;
     } else if result == -3i32 {
-        wait_ready(fd, std.os.POLLOUT, started, watcher)?;
+        wait_ready(fd.borrow().raw_fd(), std.os.POLLOUT, started, timeout, watcher)?;
     } else {
         fail Problem.TlsFailed
     };
@@ -68,7 +72,7 @@ priv fn handshake(fd: std.os.Fd, session: artery.platform_tls.Session, watcher: 
         if std.perf.now_ns() - started >= IDLE_NS { fail std.sys.io(.TimedOut, "") };
         let status = artery.platform_tls.Linux.handshake(session);
         if status == 0i32 { return };
-        wait_tls(fd, status, started, watcher)?;
+        wait_tls(fd, status, started, IDLE_NS, watcher)?;
     }
 }
 
@@ -80,20 +84,24 @@ priv fn shutdown(fd: std.os.Fd, session: artery.platform_tls.Session, send_only:
         if std.perf.now_ns() - started >= IDLE_NS { fail std.sys.io(.TimedOut, "") };
         let status = artery.platform_tls.Linux.shutdown(session, send_only);
         if status == 0i32 { return };
-        wait_tls(fd, status, started, watcher)?;
+        wait_tls(fd, status, started, IDLE_NS, watcher)?;
     }
 }
 
 priv fn recv(fd: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, limit: u64, watcher: std.sys.SignalWatcher) -> u64
     needs { artery.platform_tls.Linux, std.sys.Signals, std.os.Libc } fails { Problem, std.sys.IoError } {
+    recv_until(fd, session, mut buffer, limit, std.perf.now_ns(), IDLE_NS, watcher)?
+}
+
+priv fn recv_until(fd: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, limit: u64, started: u64, timeout: u64, watcher: std.sys.SignalWatcher) -> u64
+    needs { artery.platform_tls.Linux, std.sys.Signals, std.os.Libc } fails { Problem, std.sys.IoError } {
     let start = buffer.len();
     // OpenSSL reads at most one application record per call.
     let end = start + std.num.min(limit, 16384u64);
     buffer.resize(end, 0u8);
-    let started = std.perf.now_ns();
     loop {
         cancelled(watcher)?;
-        if std.perf.now_ns() - started >= IDLE_NS { fail std.sys.io(.TimedOut, "") };
+        if std.perf.now_ns() - started >= timeout { fail std.sys.io(.TimedOut, "") };
         let status = artery.platform_tls.Linux.read(session, mut buffer.slice_mut(start, end));
         if status >= 0i32 {
             let count = status.to_u64();
@@ -104,7 +112,7 @@ priv fn recv(fd: std.os.Fd, session: artery.platform_tls.Session, mut buffer: st
             buffer.truncate(start);
             return 0u64
         };
-        wait_tls(fd, status, started, watcher)?;
+        wait_tls(fd, status, started, timeout, watcher)?;
     }
 }
 
@@ -120,17 +128,22 @@ priv fn write_socket(fd: std.os.Fd, session: artery.platform_tls.Session, buffer
             offset = offset + status.to_u64();
             last_progress = std.perf.now_ns();
         } else {
-            wait_tls(fd, status, last_progress, watcher)?;
+            wait_tls(fd, status, last_progress, IDLE_NS, watcher)?;
         };
     }
 }
 
 priv fn read_exact(fd: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, length: u64, watcher: std.sys.SignalWatcher)
     needs { artery.platform_tls.Linux, std.sys.Signals, std.os.Libc } fails { Problem, std.sys.IoError } {
+    read_exact_until(fd, session, mut buffer, length, std.perf.now_ns(), IDLE_NS, watcher)?
+}
+
+priv fn read_exact_until(fd: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, length: u64, started: u64, timeout: u64, watcher: std.sys.SignalWatcher)
+    needs { artery.platform_tls.Linux, std.sys.Signals, std.os.Libc } fails { Problem, std.sys.IoError } {
     buffer.clear();
     while buffer.len() < length {
         let remaining = length - buffer.len();
-        if recv(fd, session, mut buffer, remaining, watcher)? == 0u64 {
+        if recv_until(fd, session, mut buffer, remaining, started, timeout, watcher)? == 0u64 {
             fail Problem.PeerClosed
         };
     }
@@ -140,6 +153,7 @@ priv fn expect_reply(fd: std.os.Fd, session: artery.platform_tls.Session, mut bu
     needs { artery.platform_tls.Linux, std.sys.Signals, std.os.Libc } fails { Problem, std.sys.IoError } {
     read_exact(fd, session, mut buffer, 1u64, watcher)?;
     if buffer.view_of()[0] == artery.protocol.SKIPPED { fail Problem.Skipped };
+    if buffer.view_of()[0] == artery.protocol.REJECTED { fail Problem.Rejected };
     if buffer.view_of()[0] != expected {
         fail Problem.UnexpectedReply
     };
@@ -190,6 +204,15 @@ pub fn send(addr: std.sys.SocketAddr, path: str, cert: str, key: str, trusted: [
 
     let buffer = std.bytes.Bytes.with_capacity(BUFFER_SIZE);
     expect_reply(peer, session, mut buffer, artery.protocol.ACCEPTED, watcher)?;
+    send_payload(peer, session, mut buffer, file, source, watcher)?;
+    shutdown(peer, session, 1u32, watcher)?;
+    expect_reply(peer, session, mut buffer, artery.protocol.COMPLETE, watcher)?;
+    shutdown(peer, session, 0u32, watcher)?;
+    source.len
+}
+
+priv fn send_payload(peer: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, file: std.os.Fd, source: std.sys.Stat, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
     Progress.update(0u64, source.len, 0.0);
     let sample = ProgressSample { time: std.perf.now_ns(), bytes: 0u64 };
     let hash = std.crypto.Sha256.new();
@@ -216,15 +239,11 @@ pub fn send(addr: std.sys.SocketAddr, path: str, cert: str, key: str, trusted: [
     let digest = std.crypto.Sha256.finish(mut hash);
     buffer.push_bytes(digest[..]);
     write_socket(peer, session, buffer, watcher)?;
-    shutdown(peer, session, 1u32, watcher)?;
-    expect_reply(peer, session, mut buffer, artery.protocol.COMPLETE, watcher)?;
-    shutdown(peer, session, 0u32, watcher)?;
-    sent
 }
 
 pub enum Collision { Rename, Skip, Overwrite }
 
-priv fn open_directory(path: str) -> std.os.DirFd
+pub fn open_directory(path: str) -> std.os.DirFd
     needs { std.os.Libc } fails { std.os.Errno, Problem } {
     let parts = std.text.split(path, "/");
     let directory = std.os.DirFd.open_dir_nofollow(if std.text.starts_with(path, "/") { "/" } else { "." })?;
@@ -295,7 +314,7 @@ pub fn receive(listener: std.os.Fd, path: str, conflict: Collision, cert: str, k
     let anchored = "/proc/self/fd/${root}/${leaf}";
     let existing = occupied(anchored)?;
     std.sys.Net.set_nonblocking(listener, true)?;
-    wait_ready(listener, std.os.POLLIN, std.perf.now_ns(), watcher)?;
+    wait_ready(listener.borrow().raw_fd(), std.os.POLLIN, std.perf.now_ns(), IDLE_NS, watcher)?;
     let peer = std.sys.Net.accept_nonblocking(listener)?;
     defer std.sys.Net.close_quiet(move peer);
 
@@ -316,6 +335,15 @@ pub fn receive(listener: std.os.Fd, path: str, conflict: Collision, cert: str, k
         reply(peer, session, mut buffer, artery.protocol.SKIPPED, watcher)?;
         fail Problem.Skipped
     };
+    if !receive_payload(peer, session, mut buffer, anchored, total, conflict, true, watcher)? {
+        fail Problem.Skipped
+    };
+    shutdown(peer, session, 0u32, watcher)?;
+    total
+}
+
+priv fn receive_payload(peer: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, anchored: str, total: u64, conflict: Collision, legacy: bool, watcher: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Fs, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
     let target = std.path.OsPath.from_str(anchored);
     let staging = std.sys.AtomicFile.create_os(target, 384u32)?;
     let (temporary, file) = std.sys.AtomicFile.into_parts(move staging);
@@ -343,17 +371,195 @@ pub fn receive(listener: std.os.Fd, path: str, conflict: Collision, cert: str, k
         read_exact(peer, session, mut buffer, 32u64, watcher)?;
         let digest = std.crypto.Sha256.finish(mut hash);
         if buffer.view_of() != digest[..] { fail Problem.IntegrityFailed };
-        buffer.clear();
-        if recv(peer, session, mut buffer, 1u64, watcher)? != 0u64 { fail Problem.ExtraPayload };
+        if legacy {
+            buffer.clear();
+            if recv(peer, session, mut buffer, 1u64, watcher)? != 0u64 { fail Problem.ExtraPayload };
+        };
         std.sys.Fs.sync(file, .Ordered)?;
     };
     std.sys.Fs.close(move file)?;
     cancelled(watcher)?;
     if !publish(temporary, anchored, conflict)? {
         reply(peer, session, mut buffer, artery.protocol.SKIPPED, watcher)?;
-        fail Problem.Skipped
+        return false
     };
     reply(peer, session, mut buffer, artery.protocol.COMPLETE, watcher)?;
+    true
+}
+
+priv struct FileOffer {
+    name: str,
+    size: u64,
+}
+
+pub struct BatchResult {
+    completed: u64,
+    skipped: u64,
+}
+
+pub fn send_batch(addr: std.sys.SocketAddr, paths: Vec<str>, cert: str, key: str, trusted: [u8], watcher: std.sys.SignalWatcher) -> BatchResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
+    if paths.len() == 0u64 || paths.len() > artery.protocol.MAX_FILES { fail Problem.InvalidOffer };
+    let manifest = artery.protocol.batch_header(paths.len());
+    let sources: Vec<std.sys.Stat> = Vec.new();
+    for path in paths {
+        let .Some(name) = (try std.path.file_name(path)).ok() else { fail Problem.InvalidSource };
+        let bytes = std.text.into_bytes(name);
+        if !artery.protocol.valid_name(bytes) { fail Problem.InvalidSource };
+        let source = std.sys.Fs.lstat(path)?;
+        if !(source.kind is .File) || source.len > artery.protocol.MAX_FILE_SIZE { fail Problem.InvalidSource };
+        sources.push(source);
+        manifest.push_u64_be(source.len);
+        manifest.push_u16_be(bytes.len().to_u16());
+        manifest.push_bytes(bytes);
+    };
+    let peer = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 10i64, nsec: 0i64 }))?;
+    defer std.sys.Net.close_quiet(move peer);
+    std.sys.Net.set_nonblocking(peer, true)?;
+    let .Some(session) = artery.platform_tls.Linux.open(peer.borrow().raw_fd(), 0u32, std.text.into_bytes(cert.clone()), std.text.into_bytes(key.clone()), trusted)
+        else { fail Problem.TlsFailed };
+    defer artery.platform_tls.Linux.free(session);
+    handshake(peer, session, watcher)?;
+    write_socket(peer, session, manifest, watcher)?;
+    let buffer = std.bytes.Bytes.with_capacity(BUFFER_SIZE);
+    // Allow time for manifest display and the receiver's decision.
+    read_exact_until(peer, session, mut buffer, 1u64, std.perf.now_ns(), 20000000000u64, watcher)?;
+    let decision = buffer.view_of()[0];
+    if decision == artery.protocol.REJECTED { fail Problem.Rejected };
+    if decision != artery.protocol.ACCEPTED { fail Problem.UnexpectedReply };
+    let completed = 0u64;
+    let skipped = 0u64;
+    let index = 0u64;
+    while index < paths.len() {
+        let path = paths[index];
+        let source = sources[index];
+        index = index + 1u64;
+        read_exact(peer, session, mut buffer, 1u64, watcher)?;
+        let status = buffer.view_of()[0];
+        if status == artery.protocol.SKIPPED {
+            Progress.file_result(index, status);
+            skipped = skipped + 1u64;
+            continue
+        };
+        if status != artery.protocol.ACCEPTED { fail Problem.UnexpectedReply };
+        let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?;
+        defer std.sys.Fs.close_quiet(move file);
+        let actual = std.sys.Fs.stat_fd(file)?;
+        if !(actual.kind is .File) || actual.dev != source.dev || actual.inode != source.inode ||
+            actual.len != source.len || actual.modified != source.modified || actual.changed != source.changed {
+            fail Problem.SourceChanged
+        };
+        send_payload(peer, session, mut buffer, file, actual, watcher)?;
+        read_exact(peer, session, mut buffer, 1u64, watcher)?;
+        let outcome = buffer.view_of()[0];
+        if outcome == artery.protocol.COMPLETE {
+            completed = completed + 1u64;
+        } else if outcome == artery.protocol.SKIPPED {
+            skipped = skipped + 1u64;
+        } else {
+            fail Problem.UnexpectedReply
+        };
+        Progress.file_result(index, outcome);
+    };
+    shutdown(peer, session, 1u32, watcher)?;
+    expect_reply(peer, session, mut buffer, artery.protocol.COMPLETE, watcher)?;
     shutdown(peer, session, 0u32, watcher)?;
-    total
+    BatchResult { completed, skipped }
+}
+
+priv fn authorize_batch(watcher: std.sys.SignalWatcher) -> bool
+    needs { std.sys.Signals, std.os.Libc } fails { Problem, std.sys.IoError } {
+    // Read a bounded exact response. EOF or any other response rejects.
+    let started = std.perf.now_ns();
+    let answer = std.bytes.Bytes.with_capacity(4u64);
+    answer.resize(4u64, 0u8);
+    let length = 0u64;
+    while length < 4u64 {
+        wait_ready(0i32, std.os.POLLIN, started, IDLE_NS, watcher)?;
+        let count = try {
+            std.os.Libc.read(0i32, mut answer.slice_mut(length, length + 1u64))?
+        } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        };
+        if count == 0i64 { return false };
+        length = length + count.to_u64();
+        if answer.view_of()[length - 1u64] == 10u8 {
+            return answer.view_range(0u64, length) == b"yes\n"
+        };
+    };
+    false
+}
+
+pub fn receive_batch(listener: std.os.Fd, root_path: str, conflict: Collision, cert: str, key: str, trusted: [u8], watcher: std.sys.SignalWatcher) -> BatchResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
+    let directory = try {
+        open_directory(root_path)?
+    } catch {
+        std.os.Errno { .. } => fail Problem.InvalidDestination,
+        _ => ?,
+    };
+    defer std.os.DirFd.close_quiet(move directory);
+    let root = directory.raw_fd();
+    std.sys.Net.set_nonblocking(listener, true)?;
+    wait_ready(listener.borrow().raw_fd(), std.os.POLLIN, std.perf.now_ns(), IDLE_NS, watcher)?;
+    let peer = std.sys.Net.accept_nonblocking(listener)?;
+    defer std.sys.Net.close_quiet(move peer);
+    let .Some(session) = artery.platform_tls.Linux.open(peer.borrow().raw_fd(), 1u32, std.text.into_bytes(cert.clone()), std.text.into_bytes(key.clone()), trusted)
+        else { fail Problem.TlsFailed };
+    defer artery.platform_tls.Linux.free(session);
+    handshake(peer, session, watcher)?;
+    let buffer = std.bytes.Bytes.with_capacity(BUFFER_SIZE);
+    let offered_at = std.perf.now_ns();
+    read_exact_until(peer, session, mut buffer, artery.protocol.BATCH_HEADER_SIZE, offered_at, IDLE_NS, watcher)?;
+    let .Some(count) = artery.protocol.batch_count(buffer.view_of()) else { fail Problem.InvalidOffer };
+    let offers: Vec<FileOffer> = Vec.new();
+    while offers.len() < count {
+        read_exact_until(peer, session, mut buffer, artery.protocol.FILE_HEADER_SIZE, offered_at, IDLE_NS, watcher)?;
+        let size = std.bytes.load_u64_be(buffer.view_of(), 0u64);
+        let length = std.bytes.load_u16_be(buffer.view_of(), 8u64).to_u64();
+        if size > artery.protocol.MAX_FILE_SIZE || length == 0u64 || length > artery.protocol.MAX_NAME {
+            fail Problem.InvalidOffer
+        };
+        read_exact_until(peer, session, mut buffer, length, offered_at, IDLE_NS, watcher)?;
+        if !artery.protocol.valid_name(buffer.view_of()) { fail Problem.InvalidOffer };
+        let name = (try std.text.from_utf8_slice(buffer.view_of())).ok().unwrap_or("");
+        offers.push(FileOffer { name: name, size: size });
+    };
+    let index = 0u64;
+    for offer in offers {
+        index = index + 1u64;
+        Progress.file_offer(index, offer.name, offer.size);
+    };
+    Progress.prompt(count);
+    if !authorize_batch(watcher)? {
+        reply(peer, session, mut buffer, artery.protocol.REJECTED, watcher)?;
+        fail Problem.Rejected
+    };
+    reply(peer, session, mut buffer, artery.protocol.ACCEPTED, watcher)?;
+    let completed = 0u64;
+    let skipped = 0u64;
+    index = 0u64;
+    for offer in offers {
+        index = index + 1u64;
+        let anchored = "/proc/self/fd/${root}/${offer.name}";
+        let existing = occupied(anchored)?;
+        if existing && conflict is .Skip {
+            reply(peer, session, mut buffer, artery.protocol.SKIPPED, watcher)?;
+            Progress.file_result(index, artery.protocol.SKIPPED);
+            skipped = skipped + 1u64;
+            continue
+        };
+        if receive_payload(peer, session, mut buffer, anchored, offer.size, conflict, false, watcher)? {
+            Progress.file_result(index, artery.protocol.COMPLETE);
+            completed = completed + 1u64;
+        } else {
+            Progress.file_result(index, artery.protocol.SKIPPED);
+            skipped = skipped + 1u64;
+        };
+    };
+    buffer.clear();
+    if recv(peer, session, mut buffer, 1u64, watcher)? != 0u64 { fail Problem.ExtraPayload };
+    reply(peer, session, mut buffer, artery.protocol.COMPLETE, watcher)?;
+    shutdown(peer, session, 0u32, watcher)?;
+    BatchResult { completed, skipped }
 }
