@@ -242,3 +242,12 @@ average throughput. Receivers also report the interval from per-file
 acceptance to the first payload bytes. Recovery reports newly transferred
 bytes from the successful attempt, with elapsed time including preparation
 and retries.
+
+### Loopback performance checks
+
+Run `python3 tests/benchmark.py build/artery --size-mib 128 --repetitions 3`
+against the release binary on Linux. The harness uses GNU time and temporary
+synthetic files. It verifies SHA-256 after each transfer and prints JSON
+measurements for ordinary, small-file, tree, paced, parallel and recoverable
+workloads. It also measures local TCP throughput and cached reads and synced
+writes. These results describe the host and loopback environment used.
