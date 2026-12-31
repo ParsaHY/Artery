@@ -74,15 +74,30 @@ priv fn io_error(kind: std.sys.IoKind) -> str {
 }
 
 priv fn endpoint(ip: str, port_text: str, loopback_only: bool) -> Option<std.sys.SocketAddr> {
-    let octets = (try std.sys.Ipv4Addr.parse(ip)).ok();
-    let .Some(addr) = octets else { return .None };
-    let port = (try std.num.parse_u64(port_text)).ok();
-    let .Some(number) = port else { return .None };
-    if (loopback_only && addr.octets()[0] != 127u8) || addr.octets()[0] == 0u8 ||
-        addr.octets()[0] >= 224u8 || number == 0u64 || number > 65535u64 {
+    let .Some(number) = (try std.num.parse_u64(port_text)).ok() else { return .None };
+    if number == 0u64 || number > 65535u64 { return .None };
+    if (try std.sys.Ipv4Addr.parse(ip)).ok() is .Some(addr) {
+        let first = addr.octets()[0];
+        if (loopback_only && first != 127u8) || first == 0u8 || first >= 224u8 { return .None };
+        return .Some(std.sys.SocketAddr.v4(addr, number.to_u16()))
+    };
+    if loopback_only { return .None };
+    let parts = std.text.split(ip, "%");
+    if parts.len() == 0u64 || parts.len() > 2u64 { return .None };
+    let .Some(addr) = (try std.sys.Ipv6Addr.parse(parts[0])).ok() else { return .None };
+    let bytes = addr.octets();
+    let link_local = bytes[0] == 254u8 && (bytes[1] & 192u8) == 128u8;
+    if addr == std.sys.Ipv6Addr.UNSPECIFIED || bytes[0] == 255u8 ||
+        (addr.hi == 0u64 && (addr.lo >> 32u32) == 65535u64) || link_local != (parts.len() == 2u64) {
         return .None
     };
-    .Some(std.sys.SocketAddr.v4(addr, number.to_u16()))
+    let scope = if link_local {
+        let .Some(index) = (try std.num.parse_u64(parts[1])).ok() else { return .None };
+        if index == 0u64 || index > 4294967295u64 { return .None };
+        index.to_u32()
+    } else { 0u32 };
+    .Some(std.sys.SocketAddr.v6_scoped(addr, number.to_u16(), scope))
+
 }
 
 priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, transfer.Progress, platform_tls.Linux, platform_discovery.Linux, platform_directory.Linux, std.sys.Env }
@@ -185,7 +200,7 @@ priv fn run_batch(args: Vec<str>) -> u8
         return 1u8
     };
     let .Some(addr) = endpoint(args[1], args[2], false) else {
-        return report_error("Use an explicit unicast IPv4 address and a port from 1 to 65535.")
+        return report_error("Use a numeric unicast IP address and a port from 1 to 65535. Link-local IPv6 requires a numeric interface index.")
     };
     let conflict: transfer.Collision = .Rename;
     let name = (try std.os.env("ARTERY_DEVICE_NAME")).ok();
@@ -205,6 +220,15 @@ priv fn run_batch(args: Vec<str>) -> u8
                 return 1u8
             };
             name = .Some(args[index + 1u64].clone());
+        };
+    };
+    if !send {
+        if (try std.os.env("ARTERY_VISIBILITY")).ok() is .Some(visibility) {
+            if visibility == "hidden" {
+                name = .None;
+            } else if visibility != "discoverable" {
+                return report_error("Set ARTERY_VISIBILITY to hidden or discoverable.")
+            };
         };
     };
     if platform_tls.Linux.init() != 0i32 { fail transfer.Problem.TlsFailed };

@@ -192,3 +192,10 @@ After confirming the result, use a new dedicated recovery directory for the
 next file. The receiver refuses to replace an unrelated existing destination
 during recovery. Directory transfers currently use the ordinary tree command
 and cannot resume.
+
+Batch transfers accept IPv4 and IPv6 addresses. Pass a link-local IPv6
+address with its numeric interface index, for example `fe80::1234%2`.
+Use `ARTERY_VISIBILITY=hidden` to suppress receiver advertisement while
+leaving manual connections available. Avahi can browse IPv4 and IPv6
+across available interfaces. IPv6 transfer has been exercised over WSL2
+loopback. Discovery on physical LANs still requires validation.

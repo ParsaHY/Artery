@@ -293,11 +293,12 @@ def test_rejections(binary, root, alice, bob, stranger, expired):
 
 
 @contextlib.contextmanager
-def batch_receiver(binary, destination, credentials, *options, env=None, advertise=False):
-    with socket.socket() as reserve:
-        reserve.bind((BATCH_LOOPBACK, 0))
+def batch_receiver(binary, destination, credentials, *options, env=None, advertise=False, address=BATCH_LOOPBACK):
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    with socket.socket(family) as reserve:
+        reserve.bind((address, 0))
         port = reserve.getsockname()[1]
-    command = [binary, "receive-batch", BATCH_LOOPBACK, str(port), destination,
+    command = [binary, "receive-batch", address, str(port), destination,
                *credentials, *options]
     with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE, env=env, bufsize=0) as process:
         try:
@@ -411,6 +412,17 @@ def test_batches(binary, root, large):
                     str(closed_port.getsockname()[1]), *alice, empty, success=False)
         assert b"Check the address and port" in error, error
 
+    ipv6_flags = ("--name", "Hidden receiver")
+    ipv6_env = {**os.environ, "ARTERY_VISIBILITY": "hidden"}
+    with batch_receiver(binary, destination, bob, *ipv6_flags, env=ipv6_env, address="::1") as (incoming, port):
+        with subprocess.Popen([binary, "send-batch", "::1", str(port), *alice, empty],
+                              stderr=subprocess.PIPE) as outgoing:
+            _, rx = incoming.communicate(b"yes\n", timeout=15)
+            _, tx = outgoing.communicate(timeout=15)
+        assert incoming.returncode == outgoing.returncode == 0, (rx, tx)
+        assert b"advertise" not in rx
+        assert sha256(destination / "empty.1") == sha256(empty)
+
     outside = bob_root / "unexpected"
     outside.symlink_to(destination, target_is_directory=True)
     error = run(binary, "receive-batch", BATCH_LOOPBACK, "47691", outside, *bob, success=False)
@@ -419,7 +431,7 @@ def test_batches(binary, root, large):
     subprocess.run([binary, "clear-diagnostics"], env=env, capture_output=True, check=True)
     assert not record.exists()
     assert {file.name for file in destination.iterdir()} == {
-        empty.name, payload.name, existing.name, renamed.name,
+        empty.name, "empty.1", payload.name, existing.name, renamed.name,
     }
     print("Batch approval, rejection, file integrity, collisions, malformed manifests, "
           "default directory and diagnostic deletion passed", flush=True)
