@@ -1,0 +1,107 @@
+namespace artery.transfer_queue
+
+const MAX_JOBS: u64 = 32u64;
+const CHECK_INTERVAL_NS: u64 = 50000000u64;
+
+priv fn collect(args: Vec<str>, mut outgoing: Vec<Vec<str>>, mut incoming: Vec<Vec<str>>) -> bool {
+    let index = 1u64;
+    while index < args.len() {
+        if outgoing.len() + incoming.len() >= MAX_JOBS { return false };
+        let command = args[index];
+        let receive = command == "receive-batch";
+        if !receive && command != "send-batch" && command != "send-tree" && command != "send-recoverable" { return false };
+        let job: Vec<str> = Vec.new();
+        while index < args.len() && args[index] != "--next" {
+            job.push(args[index].clone());
+            index = index + 1u64;
+        };
+        if job.len() < 7u64 || job.len() > 134u64 { return false };
+        if receive { incoming.push(job) } else { outgoing.push(job) };
+        if index < args.len() {
+            index = index + 1u64;
+            if index == args.len() { return false };
+        };
+    };
+    outgoing.len() + incoming.len() > 0u64
+}
+
+priv fn stop_child(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let _ = try std.sys.Process.kill(child.pid().to_u64(), 2i32);
+    let status = (try child.wait_within(1000000000u64)).ok();
+    if status is .Some(.Some(_)) {
+        let _ = try std.sys.IoChild.wait(move child);
+    } else {
+        std.sys.IoChild.abort(move child);
+    };
+}
+
+priv fn stop(move active: Vec<std.sys.IoChild>) needs { std.sys.Process } {
+    Vec.drain_with(move active, stop_child);
+}
+
+priv fn advance(program: str, jobs: Vec<Vec<str>>, mut index: u64, mut active: Vec<std.sys.IoChild>, receive: bool) -> u64
+    needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let failed = 0u64;
+    if active.try_pop() is .Some(child) {
+        let status = try { child.try_wait()? } catch {
+            error => {
+                std.sys.IoChild.abort(move child);
+                fail error
+            },
+        };
+        let .Some(_) = status else {
+            active.push(move child);
+            return 0u64
+        };
+        let exit = std.sys.IoChild.wait(move child)?;
+        if exit is .Code { code: 0u8 } {
+            std.sys.Stdio.eprintln("Queue job ${index} completed.");
+        } else {
+            failed = 1u64;
+            std.sys.Stdio.eprintln("Queue job ${index} failed.");
+        };
+    };
+    if index < jobs.len() {
+        let job = jobs[index];
+        let command = std.sys.command(program);
+        for argument in job { std.sys.arg(mut command, argument) };
+        let options = std.sys.SpawnOptions {
+            stdin: if receive { .Inherit } else { .Null },
+            stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+        };
+        index = index + 1u64;
+        std.sys.Stdio.eprintln(if receive { "Starting queued receive ${index}." } else { "Starting queued send ${index}." });
+        active.push(std.sys.spawn_io(command, options)?);
+    };
+    failed
+}
+
+pub fn run(args: Vec<str>) -> u8
+    needs { std.sys.Process, std.sys.Stdio, std.sys.Signals } fails { artery.transfer.Problem, std.sys.IoError } {
+    let outgoing: Vec<Vec<str>> = Vec.new();
+    let incoming: Vec<Vec<str>> = Vec.new();
+    if !collect(args, mut outgoing, mut incoming) {
+        std.sys.Stdio.eprintln("Queue 1 to 32 batch commands, separated by --next.");
+        return 1u8
+    };
+    let program = std.sys.Process.self_path()?;
+    let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?;
+    defer { let _ = try std.sys.Signals.close(move watcher); };
+    let sending: Vec<std.sys.IoChild> = Vec.new();
+    let receiving: Vec<std.sys.IoChild> = Vec.new();
+    defer stop(move sending);
+    defer stop(move receiving);
+    let sent = 0u64;
+    let received = 0u64;
+    let failures = 0u64;
+    loop {
+        failures = failures + advance(program, incoming, mut received, mut receiving, true)?;
+        failures = failures + advance(program, outgoing, mut sent, mut sending, false)?;
+        if sent == outgoing.len() && received == incoming.len() && sending.len() == 0u64 && receiving.len() == 0u64 {
+            break
+        };
+        if std.sys.Signals.wait(watcher, .Some(CHECK_INTERVAL_NS))?.is_some() { fail artery.transfer.Problem.Cancelled };
+    };
+    std.sys.Stdio.eprintln("Queue finished with ${failures} failed jobs.");
+    if failures == 0u64 { 0u8 } else { 1u8 }
+}

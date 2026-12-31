@@ -55,6 +55,7 @@ priv fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Controlled mutual TLS prototype. Use synthetic data on an isolated network.");
     std.sys.Stdio.eprintln("Usage: artery discover");
     std.sys.Stdio.eprintln("       artery clear-diagnostics");
+    std.sys.Stdio.eprintln("       artery queue BATCH_COMMAND ... [--next BATCH_COMMAND ...]");
     std.sys.Stdio.eprintln("       artery preferences show|reset|set KEY VALUE");
     std.sys.Stdio.eprintln("       artery history [clear]");
     std.sys.Stdio.eprintln("       artery trust-policy TRUST_RECORD [on|off]");
@@ -115,12 +116,13 @@ priv fn endpoint(ip: str, port_text: str, loopback_only: bool) -> Option<std.sys
 
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, transfer.Progress, platform_tls.Linux, platform_discovery.Linux, platform_directory.Linux, std.sys.Env }
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, transfer.Progress, platform_tls.Linux, platform_discovery.Linux, platform_directory.Linux, std.sys.Env }
     fails { transfer.Problem, std.sys.IoError } {
     if args.len() == 1u64 && args[0] == "--help" {
         usage();
         return 0u8
     };
+    if args.len() > 0u64 && args[0] == "queue" { return transfer_queue.run(args)? };
     if args.len() > 0u64 && (args[0] == "preferences" || args[0] == "history" || args[0] == "trust-policy" || args[0] == "trust") {
         return run_settings(args)?
     };
