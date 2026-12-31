@@ -46,6 +46,8 @@ priv layer TerminalProgress: transfer.Progress needs { std.sys.Stdio, std.sys.Fs
         allowed
     }
 
+    fn retry(attempt: u64) { std.sys.Stdio.eprintln("Recovery connection attempt ${attempt} of 3.") }
+
     fn verifying(total: u64) {
         std.sys.Stdio.eprintln("Verifying: ${total}/${total} bytes (100%)");
     }
@@ -292,7 +294,8 @@ priv fn run_batch(args: Vec<str>) -> u8
         };
         std.sys.Stdio.eprintln("Waiting for one authenticated batch.");
         let recovery = (try std.os.env("ARTERY_RECOVERY_DIR")).ok();
-        transfer.receive_batch(listener, directory, recovery, conflict, args[4], args[5], trusted, watcher)?
+        let allow_retry = (try std.os.env("ARTERY_RECOVERY_RETRY")).ok() == .Some("1");
+        transfer.receive_batch(listener, directory, recovery, allow_retry, conflict, args[4], args[5], trusted, watcher)?
     };
     std.sys.Stdio.eprintln("Batch complete: ${outcome.completed} completed, ${outcome.skipped} skipped.");
     0u8
@@ -313,6 +316,7 @@ pub fn main() -> u8 {
             transfer.Problem.ExtraPayload => report_error("Peer sent more bytes than declared."),
             transfer.Problem.TlsFailed => report_error("TLS authentication or encrypted I/O failed."),
             transfer.Problem.InvalidSettings => report_error("Invalid local configuration record."),
+            transfer.Problem.RecoveryInterrupted => report_error("Recovery connections exhausted. Restart the receiver and resume using the same source."),
             transfer.Problem.CheckpointMismatch => report_error("Recovery checkpoint does not match this offer or its staged data."),
             transfer.Problem.IntegrityFailed => report_error("Received data did not match the SHA-256 digest."),
             transfer.Problem.InvalidDestination => report_error("Destination must be an ordinary file path without symlinks or parent traversal."),

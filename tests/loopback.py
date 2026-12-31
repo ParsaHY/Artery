@@ -258,7 +258,7 @@ def test_rejections(binary, root, alice, bob, stranger, expired):
                         digest = bytes(32)
                     conn.sendall(payload + b"\x03" + digest + (b"extra" if mode == "extra" else b""))
             expected = {
-                "digest": b"SHA-256", "extra": b"more bytes", "disconnect": b"TLS authentication",
+                "digest": b"SHA-256", "extra": b"more bytes", "disconnect": b"Peer disconnected",
                 "cancel": b"cancelled", "storage": b"size limit",
             }
             expect_exit(process, expected[mode])

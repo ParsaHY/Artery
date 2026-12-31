@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "tls.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <signal.h>
@@ -169,12 +170,25 @@ done:
     return tls;
 }
 
-static int32_t status(SSL *ssl, int result)
+static int32_t status(struct artery_tls *tls, int result)
 {
-    switch (SSL_get_error(ssl, result)) {
+    int system_error = errno;
+    switch (SSL_get_error(tls->ssl, result)) {
     case SSL_ERROR_WANT_READ: return ARTERY_TLS_WANT_READ;
     case SSL_ERROR_WANT_WRITE: return ARTERY_TLS_WANT_WRITE;
     case SSL_ERROR_ZERO_RETURN: return ARTERY_TLS_CLOSED;
+    case SSL_ERROR_SYSCALL:
+        if (tls->verified && (system_error == 0 || system_error == ECONNRESET ||
+            system_error == EPIPE || system_error == ETIMEDOUT))
+            return ARTERY_TLS_INTERRUPTED;
+        return ARTERY_TLS_ERROR;
+    case SSL_ERROR_SSL: {
+        unsigned long error = ERR_peek_error();
+        if (tls->verified && ERR_GET_LIB(error) == ERR_LIB_SSL &&
+            ERR_GET_REASON(error) == SSL_R_UNEXPECTED_EOF_WHILE_READING)
+            return ARTERY_TLS_INTERRUPTED;
+        return ARTERY_TLS_ERROR;
+    }
     default: return ARTERY_TLS_ERROR;
     }
 }
@@ -182,8 +196,9 @@ static int32_t status(SSL *ssl, int result)
 int32_t artery_tls_handshake(struct artery_tls *tls)
 {
     ERR_clear_error();
+    errno = 0;
     int result = SSL_do_handshake(tls->ssl);
-    if (result != 1) return status(tls->ssl, result);
+    if (result != 1) return status(tls, result);
     X509 *peer = SSL_get0_peer_certificate(tls->ssl);
     unsigned char actual[EVP_MAX_MD_SIZE], expected[EVP_MAX_MD_SIZE];
     unsigned int actual_len = 0, expected_len = 0;
@@ -201,8 +216,9 @@ int32_t artery_tls_read(struct artery_tls *tls, uint8_t *out, size_t len)
     if (!tls->verified || !len || len > 262144) return ARTERY_TLS_ERROR;
     ERR_clear_error();
     size_t count = 0;
+    errno = 0;
     int result = SSL_read_ex(tls->ssl, out, len, &count);
-    return result == 1 ? (int32_t)count : status(tls->ssl, result);
+    return result == 1 ? (int32_t)count : status(tls, result);
 }
 
 int32_t artery_tls_write(struct artery_tls *tls, const uint8_t *data, size_t len)
@@ -210,16 +226,18 @@ int32_t artery_tls_write(struct artery_tls *tls, const uint8_t *data, size_t len
     if (!tls->verified || !len || len > 262144) return ARTERY_TLS_ERROR;
     ERR_clear_error();
     size_t count = 0;
+    errno = 0;
     int result = SSL_write_ex(tls->ssl, data, len, &count);
-    return result == 1 ? (int32_t)count : status(tls->ssl, result);
+    return result == 1 ? (int32_t)count : status(tls, result);
 }
 
 int32_t artery_tls_shutdown(struct artery_tls *tls, uint32_t send_only)
 {
     if (!tls->verified) return ARTERY_TLS_ERROR;
     ERR_clear_error();
+    errno = 0;
     int result = SSL_shutdown(tls->ssl);
     if (result == 1) return 0;
     if (result == 0) return send_only ? 0 : ARTERY_TLS_WANT_READ;
-    return status(tls->ssl, result);
+    return status(tls, result);
 }

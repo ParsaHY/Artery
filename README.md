@@ -218,3 +218,19 @@ An already running transfer can finish using the certificate it has
 authenticated. `trust-policy TRUST_RECORD on` opts that pinned certificate
 into automatic acceptance for batch offers. `trust-policy TRUST_RECORD off`
 revokes automatic acceptance. Manual approval is the default.
+
+The recoverable sender makes at most three connection attempts on eligible
+transport failures. Set `ARTERY_RECOVERY_RETRY=1` on the receiver to let it
+keep the listener available across up to three interrupted recovery attempts.
+Each incoming attempt still requires manual approval unless that trusted
+peer has opted-in auto-acceptance. Press Ctrl+C to stop retrying and leave
+the last durable prefix available for manual recovery.
+
+### Transfer queue
+
+`artery queue` accepts up to 32 batch commands separated by `--next`.
+Pass each command and its arguments as you would after `artery`, for
+example `artery queue send-batch ... --next receive-batch ...`.
+The queue runs one outgoing and one incoming transfer at a time. The
+incoming transfer uses the terminal for approval when required. Ctrl+C
+stops the active jobs and discards the in-memory queue.

@@ -15,7 +15,8 @@ enum artery_tls_status {
     ARTERY_TLS_ERROR = -1,
     ARTERY_TLS_WANT_READ = -2,
     ARTERY_TLS_WANT_WRITE = -3,
-    ARTERY_TLS_CLOSED = -4
+    ARTERY_TLS_CLOSED = -4,
+    ARTERY_TLS_INTERRUPTED = -5
 };
 
 struct artery_tls;

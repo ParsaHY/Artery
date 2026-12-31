@@ -9,6 +9,7 @@ import sys
 import tempfile
 
 from loopback import BATCH_LOOPBACK, batch_receiver, enroll, identity, peer, sha256
+from relay import relay
 
 
 def reconnect(binary, destination, sender, receiver, source, env, answer=b"yes\n"):
@@ -96,7 +97,24 @@ def main():
         result = reconnect(binary, destination, sender, receiver, source, env)
         assert result[:2] == (0, 0) and f"{size}/{size}".encode() in result[3], result
         assert [path.name for path in destination.iterdir()] == [source.name]
-    print("Checkpoint interruption, source and staged-data rejection, resume and completion replay passed")
+
+        retry_state = root / "retry-state"
+        retry_state.mkdir(mode=0o700)
+        retry_destination = root / "retry-receive"
+        retry_destination.mkdir()
+        retry_env = {**env, "ARTERY_RECOVERY_DIR": str(retry_state), "ARTERY_RECOVERY_RETRY": "1"}
+        with batch_receiver(binary, retry_destination, receiver, env=retry_env) as (incoming, port):
+            with relay(port, drop_after=checkpoint + 65536) as (relay_port, _):
+                command = [binary, "send-recoverable", BATCH_LOOPBACK, str(relay_port), *sender, source]
+                with subprocess.Popen(command, stderr=subprocess.PIPE) as outgoing:
+                    _, receive_log = incoming.communicate(b"yes\nyes\n", timeout=30)
+                    _, send_log = outgoing.communicate(timeout=30)
+                assert incoming.returncode == outgoing.returncode == 0, (receive_log, send_log)
+                assert b"Recovery connection attempt 2" in receive_log and b"Recovery connection attempt 2" in send_log
+                assert f"{checkpoint}/{size}".encode() in send_log
+        assert sha256(retry_destination / source.name) == sha256(source)
+
+    print("Checkpoint interruption, source and staged-data rejection, resume, automatic retry and completion replay passed")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 namespace artery.transfer
 
 pub const BUFFER_SIZE: u64 = 262144u64;
+// The Linux TLS adapter bounds each write independently of filesystem reads.
+const TLS_WRITE_LIMIT: u64 = 262144u64;
 const IDLE_NS: u64 = 10000000000u64;
 const PROGRESS_INTERVAL_NS: u64 = 250000000u64;
 const NS_PER_SECOND: f64 = 1000000000.0;
@@ -12,6 +14,7 @@ pub service Progress {
     fn file_result(index: u64, result: FileResult);
     fn prompt(count: u64);
     fn auto_accept(trusted: [u8]) -> bool;
+    fn retry(attempt: u64);
 }
 
 pub enum FileResult {
@@ -33,6 +36,7 @@ pub enum Problem {
     IntegrityFailed,
     CheckpointMismatch,
     InvalidSettings,
+    RecoveryInterrupted,
     InvalidDestination,
     Skipped,
     Rejected,
@@ -69,6 +73,8 @@ priv fn wait_tls(fd: std.os.Fd, result: i32, started: u64, timeout: u64, watcher
         wait_ready(fd.borrow().raw_fd(), std.os.POLLIN, started, timeout, watcher)?;
     } else if result == -3i32 {
         wait_ready(fd.borrow().raw_fd(), std.os.POLLOUT, started, timeout, watcher)?;
+    } else if result == -5i32 {
+        fail Problem.PeerClosed
     } else {
         fail Problem.TlsFailed
     };
@@ -133,7 +139,8 @@ priv fn write_socket(fd: std.os.Fd, session: artery.platform_tls.Session, buffer
     while offset < buffer.len() {
         cancelled(watcher)?;
         if std.perf.now_ns() - last_progress >= IDLE_NS { fail std.sys.io(.TimedOut, "") };
-        let status = artery.platform_tls.Linux.write(session, buffer.view_range(offset, buffer.len()));
+        let end = std.num.min(buffer.len(), offset + TLS_WRITE_LIMIT);
+        let status = artery.platform_tls.Linux.write(session, buffer.view_range(offset, end));
         if status > 0i32 {
             offset = offset + status.to_u64();
             last_progress = std.perf.now_ns();
@@ -514,7 +521,24 @@ priv fn authorize_batch(watcher: std.sys.SignalWatcher) -> bool
     false
 }
 
-pub fn receive_batch(listener: std.os.Fd, root_path: str, recovery: Option<str>, conflict: Collision, cert: str, key: str, trusted: [u8], watcher: std.sys.SignalWatcher) -> BatchResult
+pub fn receive_batch(listener: std.os.Fd, root_path: str, recovery: Option<str>, allow_retry: bool, conflict: Collision, cert: str, key: str, trusted: [u8], watcher: std.sys.SignalWatcher) -> BatchResult
+    needs { artery.platform_directory.Linux, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
+    let attempt = 1u64;
+    loop {
+        try {
+            return receive_batch_attempt(listener, root_path, recovery, allow_retry, conflict, cert, key, trusted, watcher)?
+        } catch {
+            Problem.RecoveryInterrupted => {
+                if attempt == 3u64 { fail Problem.RecoveryInterrupted };
+                attempt = attempt + 1u64;
+                Progress.retry(attempt);
+            },
+            _ => ?,
+        };
+    }
+}
+
+priv fn receive_batch_attempt(listener: std.os.Fd, root_path: str, recovery: Option<str>, allow_retry: bool, conflict: Collision, cert: str, key: str, trusted: [u8], watcher: std.sys.SignalWatcher) -> BatchResult
     needs { artery.platform_directory.Linux, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
     let directory = try {
         open_directory(root_path)?
@@ -540,7 +564,23 @@ pub fn receive_batch(listener: std.os.Fd, root_path: str, recovery: Option<str>,
             reply(peer, session, mut buffer, artery.protocol.REJECTED, watcher)?;
             fail Problem.Rejected
         };
-        return receive_recoverable(peer, session, mut buffer, directory, state_path, trusted, offered_at, watcher)?
+        return try {
+            receive_recoverable(peer, session, mut buffer, directory, state_path, trusted, offered_at, watcher)?
+        } catch {
+            Problem.CheckpointMismatch => {
+                reply(peer, session, mut buffer, artery.protocol.CHECKPOINT_MISMATCH, watcher)?;
+                fail Problem.CheckpointMismatch
+            },
+            Problem.PeerClosed => {
+                if allow_retry { fail Problem.RecoveryInterrupted };
+                fail Problem.PeerClosed
+            },
+            std.sys.IoError { kind, path } => {
+                if allow_retry && retryable_connection(kind) { fail Problem.RecoveryInterrupted };
+                fail std.sys.IoError { kind, path }
+            },
+            _ => ?,
+        }
     };
     if artery.protocol.tree_count(buffer.view_of()) is .Some(count) {
         return receive_tree(peer, session, mut buffer, directory, count, offered_at, conflict, trusted, watcher)?
@@ -974,6 +1014,38 @@ pub fn send_recoverable(addr: std.sys.SocketAddr, path: str, cert: str, key: str
     manifest.push_u16_be(name_bytes.len().to_u16());
     manifest.push_bytes(digest[..]);
     manifest.push_bytes(name_bytes);
+    let attempt = 1u64;
+    loop {
+        let retry = try {
+            return recoverable_send_attempt(addr, file, source, digest, manifest, mut buffer, cert, key, trusted, watcher)?
+        } catch {
+            Problem.PeerClosed => true,
+            std.sys.IoError { kind, path } => {
+                if !retryable_connection(kind) { fail std.sys.IoError { kind, path } };
+                true
+            },
+            _ => ?,
+        };
+        if retry {
+            if attempt == 3u64 { fail Problem.RecoveryInterrupted };
+            attempt = attempt + 1u64;
+            Progress.retry(attempt);
+            let _ = std.os.term_poll(-1i32, 0i16, if attempt == 2u64 { 250i32 } else { 500i32 });
+            cancelled(watcher)?;
+        };
+    }
+}
+
+priv fn retryable_connection(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .TimedOut | .BrokenPipe | .UnexpectedEof => true,
+        .Other { code } => code == std.os.ECONNRESET || code == std.os.ECONNREFUSED || code == std.os.ETIMEDOUT,
+        _ => false,
+    }
+}
+
+priv fn recoverable_send_attempt(addr: std.sys.SocketAddr, file: std.os.Fd, source: std.sys.Stat, digest: [u8; 32], manifest: std.bytes.Bytes, mut buffer: std.bytes.Bytes, cert: str, key: str, trusted: [u8], watcher: std.sys.SignalWatcher) -> BatchResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
     let peer = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 10i64, nsec: 0i64 }))?;
     defer std.sys.Net.close_quiet(move peer);
     std.sys.Net.set_nonblocking(peer, true)?;
@@ -983,6 +1055,7 @@ pub fn send_recoverable(addr: std.sys.SocketAddr, path: str, cert: str, key: str
     handshake(peer, session, watcher)?;
     write_socket(peer, session, manifest, watcher)?;
     read_exact_until(peer, session, mut buffer, 1u64, std.perf.now_ns(), 20000000000u64, watcher)?;
+    if buffer.view_of()[0] == artery.protocol.CHECKPOINT_MISMATCH { fail Problem.CheckpointMismatch };
     if buffer.view_of()[0] == artery.protocol.REJECTED { fail Problem.Rejected };
     if buffer.view_of()[0] != artery.protocol.ACCEPTED { fail Problem.UnexpectedReply };
     read_exact(peer, session, mut buffer, 40u64, watcher)?;

@@ -46,6 +46,7 @@ pub const BATCH_HEADER_SIZE: u64 = 6u64;
 pub const FILE_HEADER_SIZE: u64 = 10u64;
 pub const MAX_FILE_SIZE: u64 = 9223372036854775807u64;
 pub const REJECTED: u8 = 5u8;
+pub const CHECKPOINT_MISMATCH: u8 = 6u8;
 
 pub fn batch_header(count: u64) -> std.bytes.Bytes {
     let header = std.bytes.Bytes.with_capacity(BATCH_HEADER_SIZE);
