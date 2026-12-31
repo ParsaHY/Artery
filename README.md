@@ -157,3 +157,19 @@ python3 tests/loopback.py build/artery --large
 
 The large case requires about 4.1 GiB of scratch storage. Use the suite on
 Linux with `/proc/self/fd` available.
+
+### Directory transfers
+
+Use `send-tree IP PORT CERT KEY TRUST_RECORD SOURCE [SOURCE ...]` with
+`receive-batch` to transfer directory trees, including empty directories.
+Both peers must support wire version 4. Use `send-batch` for ordinary-file
+transfers to a version 3 receiver. The receiver presents the authenticated
+offer for approval before creating directories or receiving file contents.
+
+A tree offer is limited to 128 entries and 16 levels. Symlinks and special
+files are rejected. File and directory modification times are applied on
+successful completion. By default, an existing destination directory causes
+the incoming root to receive a numbered name. With `--skip`, the existing
+directory and its incoming subtree are skipped. An overwrite request
+cannot replace or merge an existing directory. An interrupted transfer can
+leave created directories and already verified files in the destination.

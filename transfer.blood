@@ -353,14 +353,14 @@ pub fn receive(listener: std.os.Fd, path: str, conflict: Collision, cert: str, k
         reply(peer, session, mut buffer, artery.protocol.SKIPPED, watcher)?;
         fail Problem.Skipped
     };
-    if receive_payload(peer, session, mut buffer, anchored, total, conflict, true, watcher)?.is_none() {
+    if receive_payload(peer, session, mut buffer, anchored, total, conflict, true, .Omit, watcher)?.is_none() {
         fail Problem.Skipped
     };
     shutdown(peer, session, 0u32, watcher)?;
     total
 }
 
-priv fn receive_payload(peer: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, anchored: str, total: u64, conflict: Collision, legacy: bool, watcher: std.sys.SignalWatcher) -> Option<str>
+priv fn receive_payload(peer: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, anchored: str, total: u64, conflict: Collision, legacy: bool, modified: std.sys.FileTime, watcher: std.sys.SignalWatcher) -> Option<str>
     needs { std.sys.Fs, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
     let parent = (try std.path.parent(anchored)).ok().unwrap_or(".");
     let temp_base = std.path.OsPath.from_str("${parent}/.artery-part");
@@ -394,6 +394,7 @@ priv fn receive_payload(peer: std.os.Fd, session: artery.platform_tls.Session, m
             buffer.clear();
             if recv(peer, session, mut buffer, 1u64, watcher)? != 0u64 { fail Problem.ExtraPayload };
         };
+        if !(modified is .Omit) { std.sys.Fs.set_times_fd(file, .Omit, modified)? };
         std.sys.Fs.sync(file, .Ordered)?;
     };
     std.sys.Fs.close(move file)?;
@@ -531,6 +532,9 @@ pub fn receive_batch(listener: std.os.Fd, root_path: str, conflict: Collision, c
     let buffer = std.bytes.Bytes.with_capacity(BUFFER_SIZE);
     let offered_at = std.perf.now_ns();
     read_exact_until(peer, session, mut buffer, artery.protocol.BATCH_HEADER_SIZE, offered_at, IDLE_NS, watcher)?;
+    if artery.protocol.tree_count(buffer.view_of()) is .Some(count) {
+        return receive_tree(peer, session, mut buffer, directory, count, offered_at, conflict, watcher)?
+    };
     let .Some(count) = artery.protocol.batch_count(buffer.view_of()) else { fail Problem.InvalidOffer };
     let offers: Vec<FileOffer> = Vec.new();
     while offers.len() < count {
@@ -570,7 +574,7 @@ pub fn receive_batch(listener: std.os.Fd, root_path: str, conflict: Collision, c
             skipped = skipped + 1u64;
             continue
         };
-        let saved = receive_payload(peer, session, mut buffer, anchored, offer.size, conflict, false, watcher)?;
+        let saved = receive_payload(peer, session, mut buffer, anchored, offer.size, conflict, false, .Omit, watcher)?;
         if saved is .Some(name) {
             Progress.file_result(index, .Saved { name: name });
             completed = completed + 1u64;
@@ -581,6 +585,335 @@ pub fn receive_batch(listener: std.os.Fd, root_path: str, conflict: Collision, c
     };
     buffer.clear();
     if recv(peer, session, mut buffer, 1u64, watcher)? != 0u64 { fail Problem.ExtraPayload };
+    reply(peer, session, mut buffer, artery.protocol.COMPLETE, watcher)?;
+    shutdown(peer, session, 0u32, watcher)?;
+    BatchResult { completed, skipped }
+}
+
+priv const MAX_TREE_DEPTH: u64 = 16u64;
+priv const DIRECTORY_NAMES_CAPACITY: u64 = 32768u64;
+
+priv struct TreeEntry {
+    parent: u64,
+    name: str,
+    directory: bool,
+    size: u64,
+    modified: i64,
+    depth: u64,
+}
+
+priv struct TreeSource {
+    entry: TreeEntry,
+    path: str,
+    stat: std.sys.Stat,
+}
+
+priv fn collect_tree(path: str, source_path: str, parent: u64, depth: u64, mut sources: Vec<TreeSource>, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals, std.os.Libc, artery.platform_directory.Linux } fails { Problem, std.sys.IoError } {
+    cancelled(watcher)?;
+    if depth > MAX_TREE_DEPTH || sources.len() >= artery.protocol.MAX_FILES { fail Problem.InvalidSource };
+    let .Some(name) = (try std.path.file_name(path)).ok() else { fail Problem.InvalidSource };
+    if !artery.protocol.valid_name(std.text.into_bytes(name.clone())) { fail Problem.InvalidSource };
+    for source in sources {
+        if source.entry.parent == parent && source.entry.name == name { fail Problem.InvalidSource };
+    };
+    let stat = std.sys.Fs.lstat(path)?;
+    let directory = stat.kind is .Dir;
+    if !directory && (!(stat.kind is .File) || stat.len > artery.protocol.MAX_FILE_SIZE) { fail Problem.InvalidSource };
+    let entry = TreeEntry { parent, name, directory, size: if directory { 0u64 } else { stat.len }, modified: stat.modified.ns, depth };
+    sources.push(TreeSource { entry, path: source_path.clone(), stat });
+    if !directory { return };
+    let index = sources.len();
+    let handle = try {
+        std.os.DirFd.open_dir_nofollow(path)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    };
+    defer std.os.DirFd.close_quiet(move handle);
+    let fd = handle.raw_fd();
+    let bytes = std.bytes.Bytes.with_capacity(DIRECTORY_NAMES_CAPACITY);
+    bytes.resize(DIRECTORY_NAMES_CAPACITY, 0u8);
+    let length = artery.platform_directory.Linux.names(fd, mut bytes.slice_mut(0u64, DIRECTORY_NAMES_CAPACITY));
+    if length < 0i32 { fail Problem.InvalidSource };
+    let start = 0u64;
+    let position = 0u64;
+    let names: Vec<str> = Vec.new();
+    while position < length.to_u64() {
+        if bytes.view_of()[position] == 0u8 {
+            let component = bytes.view_range(start, position);
+            if !artery.protocol.valid_name(component) || names.len() >= artery.protocol.MAX_FILES { fail Problem.InvalidSource };
+            names.push((try std.text.from_utf8_slice(component)).ok().unwrap_or(""));
+            start = position + 1u64;
+        };
+        position = position + 1u64;
+    };
+    names.sort();
+    for child in names {
+        collect_tree("/proc/self/fd/${fd}/${child}", "${source_path}/${child}", index, depth + 1u64, mut sources, watcher)?;
+    }
+}
+
+priv fn write_tree_entry(mut manifest: std.bytes.Bytes, entry: TreeEntry) {
+    let name = std.text.into_bytes(entry.name.clone());
+    manifest.push_u16_be(entry.parent.to_u16());
+    manifest.push_byte(if entry.directory { 1u8 } else { 0u8 });
+    manifest.push_u64_be(entry.size);
+    manifest.push_u64_be(entry.modified.to_u64());
+    manifest.push_u16_be(name.len().to_u16());
+    manifest.push_bytes(name);
+}
+
+pub fn send_tree(addr: std.sys.SocketAddr, paths: Vec<str>, cert: str, key: str, trusted: [u8], watcher: std.sys.SignalWatcher) -> BatchResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux, artery.platform_directory.Linux } fails { Problem, std.sys.IoError } {
+    let sources: Vec<TreeSource> = Vec.new();
+    for path in paths {
+        let parent = (try std.path.parent(path)).ok().unwrap_or(".");
+        let .Some(leaf) = (try std.path.file_name(path)).ok() else { fail Problem.InvalidSource };
+        let directory = try { open_directory(parent)? } catch {
+            std.os.Errno { code } => fail std.sys.io_of(code, ""),
+            _ => ?,
+        };
+        defer std.os.DirFd.close_quiet(move directory);
+        let root = directory.raw_fd();
+        collect_tree("/proc/self/fd/${root}/${leaf}", path, 0u64, 1u64, mut sources, watcher)?;
+    };
+    if sources.len() == 0u64 { fail Problem.InvalidSource };
+    let manifest = artery.protocol.tree_header(sources.len());
+    for source in sources { write_tree_entry(mut manifest, source.entry) };
+    let peer = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 10i64, nsec: 0i64 }))?;
+    defer std.sys.Net.close_quiet(move peer);
+    std.sys.Net.set_nonblocking(peer, true)?;
+    let .Some(session) = artery.platform_tls.Linux.open(peer.borrow().raw_fd(), 0u32, std.text.into_bytes(cert.clone()), std.text.into_bytes(key.clone()), trusted)
+        else { fail Problem.TlsFailed };
+    defer artery.platform_tls.Linux.free(session);
+    handshake(peer, session, watcher)?;
+    write_socket(peer, session, manifest, watcher)?;
+    let buffer = std.bytes.Bytes.with_capacity(BUFFER_SIZE);
+    read_exact_until(peer, session, mut buffer, 1u64, std.perf.now_ns(), 20000000000u64, watcher)?;
+    if buffer.view_of()[0] == artery.protocol.REJECTED { fail Problem.Rejected };
+    if buffer.view_of()[0] != artery.protocol.ACCEPTED { fail Problem.UnexpectedReply };
+    let completed = 0u64;
+    let skipped = 0u64;
+    let index = 0u64;
+    for source in sources {
+        index = index + 1u64;
+        read_exact(peer, session, mut buffer, 1u64, watcher)?;
+        let status = buffer.view_of()[0];
+        if status == artery.protocol.SKIPPED {
+            skipped = skipped + 1u64;
+            Progress.file_result(index, .Skipped);
+            continue
+        };
+        if !source.entry.directory {
+            if status != artery.protocol.ACCEPTED { fail Problem.UnexpectedReply };
+            let parent = (try std.path.parent(source.path)).ok().unwrap_or(".");
+            let directory = try { open_directory(parent)? } catch {
+                std.os.Errno { code } => fail std.sys.io_of(code, ""),
+                _ => ?,
+            };
+            defer std.os.DirFd.close_quiet(move directory);
+            let root = directory.raw_fd();
+            let file = std.sys.Fs.open("/proc/self/fd/${root}/${source.entry.name}", .ReadNonBlockNoFollow)?;
+            defer std.sys.Fs.close_quiet(move file);
+            let actual = std.sys.Fs.stat_fd(file)?;
+            if !(actual.kind is .File) || actual.dev != source.stat.dev || actual.inode != source.stat.inode ||
+                actual.len != source.stat.len || actual.modified != source.stat.modified || actual.changed != source.stat.changed {
+                fail Problem.SourceChanged
+            };
+            send_payload(peer, session, mut buffer, file, actual, watcher)?;
+            read_exact(peer, session, mut buffer, 1u64, watcher)?;
+        };
+        let outcome = buffer.view_of()[0];
+        if outcome == artery.protocol.COMPLETE {
+            completed = completed + 1u64;
+            Progress.file_result(index, .Completed);
+        } else if outcome == artery.protocol.SKIPPED {
+            skipped = skipped + 1u64;
+            Progress.file_result(index, .Skipped);
+        } else { fail Problem.UnexpectedReply };
+    };
+    shutdown(peer, session, 1u32, watcher)?;
+    expect_reply(peer, session, mut buffer, artery.protocol.COMPLETE, watcher)?;
+    shutdown(peer, session, 0u32, watcher)?;
+    BatchResult { completed, skipped }
+}
+
+priv fn read_tree_entries(peer: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, count: u64, offered_at: u64, watcher: std.sys.SignalWatcher) -> Vec<TreeEntry>
+    needs { std.sys.Signals, std.os.Libc, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
+    let entries: Vec<TreeEntry> = Vec.new();
+    while entries.len() < count {
+        read_exact_until(peer, session, mut buffer, artery.protocol.TREE_ENTRY_SIZE, offered_at, IDLE_NS, watcher)?;
+        let parent = std.bytes.load_u16_be(buffer.view_of(), 0u64).to_u64();
+        let kind = buffer.view_of()[2];
+        let size = std.bytes.load_u64_be(buffer.view_of(), 3u64);
+        let modified = std.bytes.load_u64_be(buffer.view_of(), 11u64).to_i64();
+        let length = std.bytes.load_u16_be(buffer.view_of(), 19u64).to_u64();
+        if parent > entries.len() || kind > 1u8 || (kind == 1u8 && size != 0u64) ||
+            size > artery.protocol.MAX_FILE_SIZE || length == 0u64 || length > artery.protocol.MAX_NAME {
+            fail Problem.InvalidOffer
+        };
+        let depth = if parent == 0u64 { 1u64 } else {
+            let ancestor = entries[parent - 1u64];
+            if !ancestor.directory { fail Problem.InvalidOffer };
+            ancestor.depth + 1u64
+        };
+        if depth > MAX_TREE_DEPTH { fail Problem.InvalidOffer };
+        read_exact_until(peer, session, mut buffer, length, offered_at, IDLE_NS, watcher)?;
+        if !artery.protocol.valid_name(buffer.view_of()) { fail Problem.InvalidOffer };
+        let name = (try std.text.from_utf8_slice(buffer.view_of())).ok().unwrap_or("");
+        for entry in entries {
+            if entry.parent == parent && entry.name == name { fail Problem.InvalidOffer };
+        };
+        entries.push(TreeEntry { parent, name, directory: kind == 1u8, size, modified, depth });
+    };
+    entries
+}
+
+priv fn create_tree_directory(parent: std.os.DirFd, name: str, conflict: Collision) -> Option<str>
+    needs { std.os.Libc } fails { Problem, std.sys.IoError } {
+    let bytes = std.text.into_bytes(name.clone());
+    let index = 0u64;
+    while index <= 100u64 {
+        let candidate = if index == 0u64 { name.clone() } else {
+            let suffix = ".${index}";
+            let limit = std.num.min(bytes.len(), artery.protocol.MAX_NAME - std.text.into_bytes(suffix.clone()).len());
+            let end = std.bytes.utf8_safe_prefix_len(bytes, limit);
+            let prefix = (try std.text.from_utf8_slice(bytes.view_range(0u64, end))).ok().unwrap_or("");
+            "${prefix}${suffix}"
+        };
+        try {
+            std.os.DirFd.mkdir_at_bytes(parent, std.text.into_bytes(candidate.clone()), 448u32)?;
+            return .Some(candidate)
+        } catch {
+            std.os.Errno { code } => if code != std.os.EEXIST { fail std.sys.io_of(code, "") },
+        };
+        if conflict is .Skip { return .None };
+        if conflict is .Overwrite { fail Problem.InvalidDestination };
+        index = index + 1u64;
+    };
+    fail std.sys.io(.Exists, "")
+}
+
+priv struct TreeDestination {
+    path: str,
+    dev: u64,
+    inode: u64,
+}
+
+priv fn open_tree_destination(root: std.os.DirFd, relative: str) -> std.os.DirFd
+    needs { std.os.Libc } fails { Problem, std.sys.IoError } {
+    try {
+        let directory = std.os.DirFd.open_dir_at_nofollow(root, ".")?;
+        errdefer std.os.DirFd.close_quiet(move directory);
+        for part in std.text.split(relative, "/") {
+            if part == "" { continue };
+            let child = std.os.DirFd.open_dir_at_nofollow(directory, part)?;
+            std.os.DirFd.close_quiet(move directory);
+            directory = move child;
+        };
+        move directory
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    }
+}
+
+priv fn checked_tree_destination(root: std.os.DirFd, destination: TreeDestination) -> std.os.DirFd
+    needs { std.os.Libc, std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let directory = open_tree_destination(root, destination.path)?;
+    errdefer std.os.DirFd.close_quiet(move directory);
+    let fd = directory.raw_fd();
+    let stat = std.sys.Fs.stat("/proc/self/fd/${fd}/.")?;
+    if stat.dev != destination.dev || stat.inode != destination.inode { fail Problem.InvalidDestination };
+    move directory
+}
+
+priv fn receive_tree(peer: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, directory: std.os.DirFd, count: u64, offered_at: u64, conflict: Collision, watcher: std.sys.SignalWatcher) -> BatchResult
+    needs { std.sys.Fs, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
+    let entries = read_tree_entries(peer, session, mut buffer, count, offered_at, watcher)?;
+    let root = directory.raw_fd();
+    let destinations: Vec<Option<TreeDestination>> = Vec.new();
+    let root_stat = std.sys.Fs.stat("/proc/self/fd/${root}/.")?;
+    destinations.push(.Some(TreeDestination { path: "", dev: root_stat.dev, inode: root_stat.inode }));
+    let display_paths: Vec<str> = Vec.new();
+    display_paths.push("");
+    let index = 0u64;
+    for entry in entries {
+        let parent = display_paths[entry.parent];
+        let path = if parent == "" { entry.name.clone() } else { "${parent}/${entry.name}" };
+        display_paths.push(path.clone());
+        index = index + 1u64;
+        Progress.file_offer(index, path, entry.size);
+    };
+    Progress.prompt(count);
+    if !authorize_batch(watcher)? {
+        reply(peer, session, mut buffer, artery.protocol.REJECTED, watcher)?;
+        fail Problem.Rejected
+    };
+    reply(peer, session, mut buffer, artery.protocol.ACCEPTED, watcher)?;
+    let completed = 0u64;
+    let skipped = 0u64;
+    index = 0u64;
+    for entry in entries {
+        index = index + 1u64;
+        let .Some(parent) = destinations[entry.parent] else {
+            destinations.push(.None);
+            reply(peer, session, mut buffer, artery.protocol.SKIPPED, watcher)?;
+            Progress.file_result(index, .Skipped);
+            skipped = skipped + 1u64;
+            continue
+        };
+        let target = checked_tree_destination(directory, parent)?;
+        defer std.os.DirFd.close_quiet(move target);
+        if entry.directory {
+            let .Some(name) = create_tree_directory(target, entry.name, conflict)? else {
+                destinations.push(.None);
+                reply(peer, session, mut buffer, artery.protocol.SKIPPED, watcher)?;
+                Progress.file_result(index, .Skipped);
+                skipped = skipped + 1u64;
+                continue
+            };
+            let fd = target.raw_fd();
+            let stat = std.sys.Fs.lstat("/proc/self/fd/${fd}/${name}")?;
+            if !(stat.kind is .Dir) { fail Problem.InvalidDestination };
+            let path = if parent.path == "" { name.clone() } else { "${parent.path}/${name}" };
+            destinations.push(.Some(TreeDestination { path, dev: stat.dev, inode: stat.inode }));
+            reply(peer, session, mut buffer, artery.protocol.COMPLETE, watcher)?;
+            Progress.file_result(index, .Saved { name });
+            completed = completed + 1u64;
+            continue
+        };
+        destinations.push(.None);
+        let fd = target.raw_fd();
+        let anchored = "/proc/self/fd/${fd}/${entry.name}";
+        if occupied(anchored)? && conflict is .Skip {
+            reply(peer, session, mut buffer, artery.protocol.SKIPPED, watcher)?;
+            Progress.file_result(index, .Skipped);
+            skipped = skipped + 1u64;
+            continue
+        };
+        let modified = std.sys.FileTime.At { value: std.time.Timestamp { ns: entry.modified } };
+        let saved = receive_payload(peer, session, mut buffer, anchored, entry.size, conflict, false, modified, watcher)?;
+        if saved is .Some(name) {
+            Progress.file_result(index, .Saved { name });
+            completed = completed + 1u64;
+        } else {
+            Progress.file_result(index, .Skipped);
+            skipped = skipped + 1u64;
+        };
+    };
+    buffer.clear();
+    if recv(peer, session, mut buffer, 1u64, watcher)? != 0u64 { fail Problem.ExtraPayload };
+    // Apply directory timestamps after their children have been published.
+    while index > 0u64 {
+        if destinations[index] is .Some(destination) {
+            let target = checked_tree_destination(directory, destination)?;
+            defer std.os.DirFd.close_quiet(move target);
+            let fd = target.raw_fd();
+            let modified = entries[index - 1u64].modified;
+            std.sys.Fs.set_times("/proc/self/fd/${fd}", .Omit, .At { value: std.time.Timestamp { ns: modified } })?;
+        };
+        index = index - 1u64;
+    };
     reply(peer, session, mut buffer, artery.protocol.COMPLETE, watcher)?;
     shutdown(peer, session, 0u32, watcher)?;
     BatchResult { completed, skipped }

@@ -46,6 +46,7 @@ priv fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("       artery clear-diagnostics");
     std.sys.Stdio.eprintln("       artery send IP PORT SOURCE CERT KEY TRUST_RECORD");
     std.sys.Stdio.eprintln("       artery send-batch IP PORT CERT KEY TRUST_RECORD SOURCE [SOURCE ...]");
+    std.sys.Stdio.eprintln("       artery send-tree IP PORT CERT KEY TRUST_RECORD SOURCE [SOURCE ...]");
     std.sys.Stdio.eprintln("       artery receive-batch BIND_IP PORT DIRECTORY|--default CERT KEY TRUST_RECORD [--skip|--overwrite] [--name NAME]");
     std.sys.Stdio.eprintln("       artery enroll PEER_CERT VERIFIED_SHA256 TRUST_RECORD");
     std.sys.Stdio.eprintln("       artery receive IP PORT DESTINATION CERT KEY TRUST_RECORD --accept [--skip|--overwrite]");
@@ -83,7 +84,7 @@ priv fn endpoint(ip: str, port_text: str, loopback_only: bool) -> Option<std.sys
     .Some(std.sys.SocketAddr.v4(addr, number.to_u16()))
 }
 
-priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, transfer.Progress, platform_tls.Linux, platform_discovery.Linux, std.sys.Env }
+priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, transfer.Progress, platform_tls.Linux, platform_discovery.Linux, platform_directory.Linux, std.sys.Env }
     fails { transfer.Problem, std.sys.IoError } {
     if args.len() == 1u64 && args[0] == "--help" {
         usage();
@@ -136,7 +137,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net
         std.sys.Fs.link_os(temp, target)?;
         return 0u8
     };
-    if args.len() > 0u64 && (args[0] == "send-batch" || args[0] == "receive-batch") {
+    if args.len() > 0u64 && (args[0] == "send-batch" || args[0] == "send-tree" || args[0] == "receive-batch") {
         return run_batch(args)?
     };
     let send = args.len() == 7u64 && args[0] == "send";
@@ -174,9 +175,9 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net
 }
 
 priv fn run_batch(args: Vec<str>) -> u8
-    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, transfer.Progress, platform_tls.Linux, platform_discovery.Linux, std.sys.Env }
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, transfer.Progress, platform_tls.Linux, platform_discovery.Linux, platform_directory.Linux, std.sys.Env }
     fails { transfer.Problem, std.sys.IoError } {
-    let send = args[0] == "send-batch";
+    let send = args[0] != "receive-batch";
     if (send && args.len() < 7u64) || (!send && (args.len() < 7u64 || args.len() > 10u64)) {
         usage();
         return 1u8
@@ -222,7 +223,11 @@ priv fn run_batch(args: Vec<str>) -> u8
             paths.push(args[index].clone());
             index = index + 1u64;
         };
-        transfer.send_batch(addr, paths, args[3], args[4], trusted, watcher)?
+        if args[0] == "send-tree" {
+            transfer.send_tree(addr, paths, args[3], args[4], trusted, watcher)?
+        } else {
+            transfer.send_batch(addr, paths, args[3], args[4], trusted, watcher)?
+        }
     } else {
         let listener = std.sys.Net.listen(addr, std.sys.ListenOptions { backlog: 1i32 })?;
         defer std.sys.Net.close_quiet(move listener);
@@ -245,14 +250,14 @@ priv fn run_batch(args: Vec<str>) -> u8
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, TerminalProgress, platform_tls.Linux, platform_discovery.Linux } {
+    provide { std.sys.Host, std.os.Libc, TerminalProgress, platform_tls.Linux, platform_discovery.Linux, platform_directory.Linux } {
         let args = std.os.args();
         let status = try {
             run(args)?
         } catch {
             transfer.Problem.Cancelled => report_error("Transfer cancelled."),
             transfer.Problem.InvalidOffer => report_error("Invalid transfer signature, version or length."),
-            transfer.Problem.InvalidSource => report_error("Source must be an ordinary file."),
+            transfer.Problem.InvalidSource => report_error("Source must be an ordinary file or a supported directory tree."),
             transfer.Problem.SourceChanged => report_error("Source changed during transfer."),
             transfer.Problem.PeerClosed => report_error("Peer disconnected before the transfer completed."),
             transfer.Problem.UnexpectedReply => report_error("Peer returned an unexpected transfer status."),
@@ -267,7 +272,7 @@ pub fn main() -> u8 {
         if args.len() > 0u64 && args[0] != "clear-diagnostics" {
             if (try std.os.env("ARTERY_DIAGNOSTICS_DIR")).ok() is .Some(path) {
                 let operation = match args[0] {
-                    "send" | "send-batch" => "send",
+                    "send" | "send-batch" | "send-tree" => "send",
                     "receive" | "receive-batch" => "receive",
                     "discover" => "discover",
                     "enroll" => "enroll",

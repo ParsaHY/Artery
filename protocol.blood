@@ -71,3 +71,21 @@ pub fn valid_name(name: [u8]) -> bool {
     };
     std.bytes.is_valid_utf8(name)
 }
+
+// Version 4 adds parent indexes and timestamps. Parent 0 denotes an offered
+// root. All other parents are one-based indexes of earlier directory entries.
+pub const TREE_ENTRY_SIZE: u64 = 21u64;
+
+pub fn tree_header(count: u64) -> std.bytes.Bytes {
+    let header = std.bytes.Bytes.with_capacity(BATCH_HEADER_SIZE);
+    header.push_bytes(b"ART\x04");
+    header.push_u16_be(count.to_u16());
+    header
+}
+
+pub fn tree_count(header: [u8]) -> Option<u64> {
+    if header.len() != BATCH_HEADER_SIZE || header[..4] != b"ART\x04" { return .None };
+    let count = std.bytes.load_u16_be(header, 4u64).to_u64();
+    if count == 0u64 || count > MAX_FILES { return .None };
+    .Some(count)
+}
