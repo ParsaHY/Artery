@@ -89,3 +89,6 @@ pub fn tree_count(header: [u8]) -> Option<u64> {
     if count == 0u64 || count > MAX_FILES { return .None };
     .Some(count)
 }
+
+// The high bit distinguishes recovery negotiation from a directory count.
+pub const RECOVERY_HEADER: [u8; 6] = [65u8, 82u8, 84u8, 4u8, 128u8, 1u8];

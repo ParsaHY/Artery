@@ -30,6 +30,7 @@ pub enum Problem {
     ExtraPayload,
     TlsFailed,
     IntegrityFailed,
+    CheckpointMismatch,
     InvalidDestination,
     Skipped,
     Rejected,
@@ -511,8 +512,8 @@ priv fn authorize_batch(watcher: std.sys.SignalWatcher) -> bool
     false
 }
 
-pub fn receive_batch(listener: std.os.Fd, root_path: str, conflict: Collision, cert: str, key: str, trusted: [u8], watcher: std.sys.SignalWatcher) -> BatchResult
-    needs { std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
+pub fn receive_batch(listener: std.os.Fd, root_path: str, recovery: Option<str>, conflict: Collision, cert: str, key: str, trusted: [u8], watcher: std.sys.SignalWatcher) -> BatchResult
+    needs { artery.platform_directory.Linux, std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
     let directory = try {
         open_directory(root_path)?
     } catch {
@@ -532,6 +533,13 @@ pub fn receive_batch(listener: std.os.Fd, root_path: str, conflict: Collision, c
     let buffer = std.bytes.Bytes.with_capacity(BUFFER_SIZE);
     let offered_at = std.perf.now_ns();
     read_exact_until(peer, session, mut buffer, artery.protocol.BATCH_HEADER_SIZE, offered_at, IDLE_NS, watcher)?;
+    if buffer.view_of() == artery.protocol.RECOVERY_HEADER[..] {
+        let .Some(state_path) = recovery else {
+            reply(peer, session, mut buffer, artery.protocol.REJECTED, watcher)?;
+            fail Problem.Rejected
+        };
+        return receive_recoverable(peer, session, mut buffer, directory, state_path, trusted, offered_at, watcher)?
+    };
     if artery.protocol.tree_count(buffer.view_of()) is .Some(count) {
         return receive_tree(peer, session, mut buffer, directory, count, offered_at, conflict, watcher)?
     };
@@ -917,4 +925,247 @@ priv fn receive_tree(peer: std.os.Fd, session: artery.platform_tls.Session, mut 
     reply(peer, session, mut buffer, artery.protocol.COMPLETE, watcher)?;
     shutdown(peer, session, 0u32, watcher)?;
     BatchResult { completed, skipped }
+}
+
+priv const CHECKPOINT_INTERVAL: u64 = 4194304u64;
+priv const CHECKPOINT_SIZE: u64 = 72u64;
+
+priv fn hash_prefix(file: std.os.Fd, length: u64, mut buffer: std.bytes.Bytes, mut hash: std.crypto.Sha256, watcher: std.sys.SignalWatcher)
+    needs { std.sys.Fs, std.sys.Signals } fails { Problem, std.sys.IoError } {
+    let offset = 0u64;
+    while offset < length {
+        cancelled(watcher)?;
+        buffer.clear();
+        let count = std.sys.Fs.read_at(file, offset, std.num.min(BUFFER_SIZE, length - offset), mut buffer)?;
+        if count == 0u64 || count > length - offset { fail Problem.SourceChanged };
+        std.crypto.Sha256.update(mut hash, buffer);
+        offset = offset + count;
+    }
+}
+
+priv fn digest_snapshot(mut hash: std.crypto.Sha256) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.with_capacity(32u64);
+    bytes.resize(32u64, 0u8);
+    std.crypto.Sha256.finish_into(hash, mut bytes.slice_mut(0u64, 32u64));
+    bytes
+}
+
+pub fn send_recoverable(addr: std.sys.SocketAddr, path: str, cert: str, key: str, trusted: [u8], watcher: std.sys.SignalWatcher) -> BatchResult
+    needs { std.sys.Fs, std.sys.Net, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
+    let .Some(name) = (try std.path.file_name(path)).ok() else { fail Problem.InvalidSource };
+    let name_bytes = std.text.into_bytes(name);
+    if !artery.protocol.valid_name(name_bytes) { fail Problem.InvalidSource };
+    let file = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?;
+    defer std.sys.Fs.close_quiet(move file);
+    let source = std.sys.Fs.stat_fd(file)?;
+    if !(source.kind is .File) || source.len > artery.protocol.MAX_FILE_SIZE { fail Problem.InvalidSource };
+    let buffer = std.bytes.Bytes.with_capacity(BUFFER_SIZE);
+    let original = std.crypto.Sha256.new();
+    hash_prefix(file, source.len, mut buffer, mut original, watcher)?;
+    let digest = std.crypto.Sha256.finish(mut original);
+    let manifest = std.bytes.Bytes.with_capacity(64u64 + name_bytes.len());
+    manifest.push_bytes(artery.protocol.RECOVERY_HEADER[..]);
+    manifest.push_u64_be(source.len);
+    manifest.push_u64_be(source.modified.ns.to_u64());
+    manifest.push_u16_be(name_bytes.len().to_u16());
+    manifest.push_bytes(digest[..]);
+    manifest.push_bytes(name_bytes);
+    let peer = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 10i64, nsec: 0i64 }))?;
+    defer std.sys.Net.close_quiet(move peer);
+    std.sys.Net.set_nonblocking(peer, true)?;
+    let .Some(session) = artery.platform_tls.Linux.open(peer.borrow().raw_fd(), 0u32, std.text.into_bytes(cert.clone()), std.text.into_bytes(key.clone()), trusted)
+        else { fail Problem.TlsFailed };
+    defer artery.platform_tls.Linux.free(session);
+    handshake(peer, session, watcher)?;
+    write_socket(peer, session, manifest, watcher)?;
+    read_exact_until(peer, session, mut buffer, 1u64, std.perf.now_ns(), 20000000000u64, watcher)?;
+    if buffer.view_of()[0] == artery.protocol.REJECTED { fail Problem.Rejected };
+    if buffer.view_of()[0] != artery.protocol.ACCEPTED { fail Problem.UnexpectedReply };
+    read_exact(peer, session, mut buffer, 40u64, watcher)?;
+    let offset = std.bytes.load_u64_be(buffer.view_of(), 0u64);
+    if offset > source.len { fail Problem.UnexpectedReply };
+    let expected_prefix = std.bytes.Bytes.with_capacity(32u64);
+    expected_prefix.push_bytes(buffer.view_range(8u64, 40u64));
+    let hash = std.crypto.Sha256.new();
+    hash_prefix(file, offset, mut buffer, mut hash, watcher)?;
+    if digest_snapshot(mut hash).view_of() != expected_prefix.view_of() { fail Problem.SourceChanged };
+    Progress.update(offset, source.len, 0.0);
+    let sent = offset;
+    let sample = ProgressSample { time: std.perf.now_ns(), bytes: offset };
+    while sent < source.len {
+        cancelled(watcher)?;
+        buffer.clear();
+        let count = std.sys.Fs.read_at(file, sent, std.num.min(BUFFER_SIZE, source.len - sent), mut buffer)?;
+        if count == 0u64 || count > source.len - sent { fail Problem.SourceChanged };
+        std.crypto.Sha256.update(mut hash, buffer);
+        write_socket(peer, session, buffer, watcher)?;
+        sent = sent + count;
+        sample = progress(sample, sent, source.len);
+    };
+    Progress.verifying(sent);
+    let final_stat = std.sys.Fs.stat_fd(file)?;
+    if final_stat.len != source.len || final_stat.modified != source.modified || final_stat.changed != source.changed ||
+        std.crypto.Sha256.finish(mut hash) != digest { fail Problem.SourceChanged };
+    shutdown(peer, session, 1u32, watcher)?;
+    expect_reply(peer, session, mut buffer, artery.protocol.COMPLETE, watcher)?;
+    shutdown(peer, session, 0u32, watcher)?;
+    BatchResult { completed: 1u64, skipped: 0u64 }
+}
+
+priv fn save_checkpoint(directory: std.os.DirFd, binding: [u8; 32], file: std.os.Fd, offset: u64, digest: [u8])
+    needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    std.sys.Fs.sync(file, .Ordered)?;
+    let fd = directory.raw_fd();
+    let target = std.path.OsPath.from_str("/proc/self/fd/${fd}/checkpoint");
+    let staging = std.sys.AtomicFile.create_os(target, 384u32)?;
+    let (temporary, record) = std.sys.AtomicFile.into_parts(move staging);
+    defer { let _ = try std.sys.Fs.remove_os(temporary); };
+    let bytes = std.bytes.Bytes.with_capacity(CHECKPOINT_SIZE);
+    bytes.push_bytes(binding[..]);
+    bytes.push_u64_be(offset);
+    bytes.push_bytes(digest);
+    {
+        errdefer std.sys.Fs.close_quiet(move record);
+        std.sys.Fs.write_all(record, bytes)?;
+        std.sys.Fs.sync(record, .Ordered)?;
+    };
+    std.sys.Fs.close(move record)?;
+    std.sys.Fs.rename_os(temporary, target)?;
+    try {
+        std.os.DirFd.sync(directory)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    };
+}
+
+priv fn open_recovery_directory(path: str) -> std.os.DirFd
+    needs { artery.platform_directory.Linux, std.os.Libc } fails { Problem, std.sys.IoError } {
+    if path == "" { fail Problem.InvalidDestination };
+    try {
+        let directory = open_directory(path)?;
+        errdefer std.os.DirFd.close_quiet(move directory);
+        let status = artery.platform_directory.Linux.lock_private(directory.raw_fd());
+        if status < 0i32 { fail std.sys.io_of(-status, "") };
+        move directory
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        _ => ?,
+    }
+}
+
+priv fn receive_recoverable(peer: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, directory: std.os.DirFd, state_path: str, trusted: [u8], offered_at: u64, watcher: std.sys.SignalWatcher) -> BatchResult
+    needs { artery.platform_directory.Linux, std.sys.Fs, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
+    read_exact_until(peer, session, mut buffer, 50u64, offered_at, IDLE_NS, watcher)?;
+    let size = std.bytes.load_u64_be(buffer.view_of(), 0u64);
+    let modified = std.bytes.load_u64_be(buffer.view_of(), 8u64).to_i64();
+    let length = std.bytes.load_u16_be(buffer.view_of(), 16u64).to_u64();
+    if size > artery.protocol.MAX_FILE_SIZE || length == 0u64 || length > artery.protocol.MAX_NAME { fail Problem.InvalidOffer };
+    let expected = std.bytes.Bytes.with_capacity(32u64);
+    expected.push_bytes(buffer.view_range(18u64, 50u64));
+    let metadata = std.bytes.Bytes.with_capacity(50u64);
+    metadata.push_bytes(buffer.view_of());
+    read_exact_until(peer, session, mut buffer, length, offered_at, IDLE_NS, watcher)?;
+    if !artery.protocol.valid_name(buffer.view_of()) { fail Problem.InvalidOffer };
+    let name = (try std.text.from_utf8_slice(buffer.view_of())).ok().unwrap_or("");
+    let root_fd = directory.raw_fd();
+    let root_stat = std.sys.Fs.stat("/proc/self/fd/${root_fd}/.")?;
+    let state = open_recovery_directory(state_path)?;
+    defer std.os.DirFd.close_quiet(move state);
+    let state_fd = state.raw_fd();
+    let state_stat = std.sys.Fs.stat("/proc/self/fd/${state_fd}/.")?;
+    if state_stat.dev != root_stat.dev || state_stat.inode == root_stat.inode { fail Problem.InvalidDestination };
+    let state_root = "/proc/self/fd/${state_fd}";
+    let data_path = "${state_root}/payload";
+    let record_path = "${state_root}/checkpoint";
+    let binding_bytes = std.bytes.Bytes.with_capacity(350u64);
+    let peer_digest = std.crypto.sha256(trusted);
+    binding_bytes.push_bytes(artery.protocol.RECOVERY_HEADER[..]);
+    binding_bytes.push_bytes(peer_digest[..]);
+    binding_bytes.push_u64_be(root_stat.dev);
+    binding_bytes.push_u64_be(root_stat.inode);
+    binding_bytes.push_bytes(metadata);
+    binding_bytes.push_bytes(buffer);
+    let binding = std.crypto.sha256(binding_bytes);
+    let record = try {
+        std.sys.Fs.read_regular_bounded_nofollow(record_path, CHECKPOINT_SIZE)?
+    } catch {
+        error => {
+            if !(error.kind is .NotFound) { fail error };
+            std.bytes.Bytes.with_capacity(0u64)
+        },
+    };
+    let has_record = record.len() != 0u64;
+    if has_record && (record.len() != CHECKPOINT_SIZE || record.view_range(0u64, 32u64) != binding[..]) {
+        fail Problem.CheckpointMismatch
+    };
+    let offset = if has_record { std.bytes.load_u64_be(record.view_of(), 32u64) } else { 0u64 };
+    if offset > size { fail Problem.CheckpointMismatch };
+    Progress.file_offer(1u64, name, size);
+    Progress.prompt(1u64);
+    if !authorize_batch(watcher)? {
+        reply(peer, session, mut buffer, artery.protocol.REJECTED, watcher)?;
+        fail Problem.Rejected
+    };
+    let data_exists = occupied(data_path)?;
+    if has_record && !data_exists { fail Problem.CheckpointMismatch };
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(data_path),
+        if data_exists { .ReadWriteNoFollow } else { .ReadWriteCreateNew }, 384u32)?;
+    defer std.sys.Fs.close_quiet(move file);
+    let actual = std.sys.Fs.stat_fd(file)?;
+    if !(actual.kind is .File) || actual.mode & 63u16 != 0u16 || actual.len < offset ||
+        (!has_record && actual.len != 0u64) || (actual.nlink != 1u64 && (offset != size || actual.len != size)) {
+        fail Problem.CheckpointMismatch
+    };
+    let hash = std.crypto.Sha256.new();
+    hash_prefix(file, offset, mut buffer, mut hash, watcher)?;
+    let prefix = digest_snapshot(mut hash);
+    if has_record && prefix.view_of() != record.view_range(40u64, 72u64) { fail Problem.CheckpointMismatch };
+    if actual.len != offset { std.sys.Fs.truncate(file, offset)? };
+    if !has_record { save_checkpoint(state, binding, file, 0u64, prefix)? };
+    reply(peer, session, mut buffer, artery.protocol.ACCEPTED, watcher)?;
+    buffer.clear();
+    buffer.push_u64_be(offset);
+    buffer.push_bytes(prefix);
+    write_socket(peer, session, buffer, watcher)?;
+    Progress.update(offset, size, 0.0);
+    let received = offset;
+    let checkpoint = offset;
+    let sample = ProgressSample { time: std.perf.now_ns(), bytes: offset };
+    while received < size {
+        buffer.clear();
+        let count = recv(peer, session, mut buffer, std.num.min(size - received, CHECKPOINT_INTERVAL - (received - checkpoint)), watcher)?;
+        if count == 0u64 { fail Problem.PeerClosed };
+        std.sys.Fs.write_at(file, received, buffer)?;
+        std.crypto.Sha256.update(mut hash, buffer);
+        received = received + count;
+        if received - checkpoint == CHECKPOINT_INTERVAL && received < size {
+            let digest = digest_snapshot(mut hash);
+            save_checkpoint(state, binding, file, received, digest)?;
+            checkpoint = received;
+        };
+        sample = progress(sample, received, size);
+    };
+    Progress.verifying(received);
+    let digest = std.crypto.Sha256.finish(mut hash);
+    if digest[..] != expected.view_of() { fail Problem.IntegrityFailed };
+    buffer.clear();
+    if recv(peer, session, mut buffer, 1u64, watcher)? != 0u64 { fail Problem.ExtraPayload };
+    let anchored = "/proc/self/fd/${root_fd}/${name}";
+    if occupied(anchored)? {
+        let published = std.sys.Fs.lstat(anchored)?;
+        if published.dev != actual.dev || published.inode != actual.inode { fail std.sys.io(.Exists, "") };
+    } else {
+        std.sys.Fs.set_times_fd(file, .Omit, .At { value: std.time.Timestamp { ns: modified } })?;
+        save_checkpoint(state, binding, file, size, digest[..])?;
+        std.sys.Fs.link_os(std.path.OsPath.from_str(data_path), std.path.OsPath.from_str(anchored))?;
+    };
+    try {
+        std.os.DirFd.sync(directory)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    };
+    reply(peer, session, mut buffer, artery.protocol.COMPLETE, watcher)?;
+    shutdown(peer, session, 0u32, watcher)?;
+    Progress.file_result(1u64, .Saved { name });
+    BatchResult { completed: 1u64, skipped: 0u64 }
 }

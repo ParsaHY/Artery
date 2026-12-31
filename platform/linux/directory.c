@@ -4,6 +4,8 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 // Return NUL-delimited names. The caller supplies a bounded buffer and
@@ -39,4 +41,15 @@ int32_t artery_directory_names(int32_t fd, uint8_t *output, size_t capacity) {
     }
     closedir(scan);
     return result;
+}
+
+int32_t artery_directory_lock_private(int32_t fd) {
+    struct stat info;
+    if (fstat(fd, &info) != 0)
+        return -errno;
+    if (!S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077))
+        return -EACCES;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0)
+        return -errno;
+    return 0;
 }

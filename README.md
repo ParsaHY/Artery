@@ -173,3 +173,22 @@ the incoming root to receive a numbered name. With `--skip`, the existing
 directory and its incoming subtree are skipped. An overwrite request
 cannot replace or merge an existing directory. An interrupted transfer can
 leave created directories and already verified files in the destination.
+
+### Resume an interrupted file
+
+Create a dedicated, empty owner-only directory on the same filesystem as the
+receiver's destination and set `ARTERY_RECOVERY_DIR` to its path when starting
+`receive-batch`. Send one ordinary file using
+`send-recoverable IP PORT CERT KEY TRUST_RECORD SOURCE`. The receiver must
+approve the offer. After disconnection, restart the receiver with the same
+settings and rerun the sender with the same file. Only the bytes after the
+last durable 4 MiB checkpoint are sent again. Both peers read and verify the
+saved prefix, and the receiver checks the complete file before publishing it.
+
+Use one private recovery directory per outstanding file. The record binds the
+file and destination to the authenticated peer. Completed records are retained
+so repeating the same operation can confirm publication without a duplicate.
+After confirming the result, use a new dedicated recovery directory for the
+next file. The receiver refuses to replace an unrelated existing destination
+during recovery. Directory transfers currently use the ordinary tree command
+and cannot resume.

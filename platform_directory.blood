@@ -2,4 +2,5 @@ namespace artery.platform_directory
 
 pub extern service Linux {
     fn names(fd: i32, mut output: [u8]) -> i32 = "artery_directory_names"
+    fn lock_private(fd: i32) -> i32 = "artery_directory_lock_private"
 }
