@@ -1,5 +1,6 @@
 """Exercise queued authenticated sends and an independent incoming slot."""
 
+import os
 from pathlib import Path
 import select
 import signal
@@ -40,6 +41,10 @@ def main():
         destinations = [root / str(index) for index in range(3)]
         for destination in destinations:
             destination.mkdir()
+        config = root / "config"
+        config.mkdir(mode=0o700)
+        env = {**os.environ, "ARTERY_CONFIG_DIR": str(config)}
+        subprocess.run([binary, "preferences", "set", "history-limit", "8"], env=env, check=True)
         incoming_port = port_number()
         receive = ["receive-batch", BATCH_LOOPBACK, incoming_port, destinations[0], *alice]
         with (
@@ -50,7 +55,7 @@ def main():
                 return ["send-batch", BATCH_LOOPBACK, str(port), *alice, source]
 
             command = [binary, "queue", *receive, "--next", *send_to(first_port), "--next", *send_to(second_port)]
-            with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0) as queue:
+            with subprocess.Popen(command, stdin=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0, env=env) as queue:
                 wait_log(queue, b"Waiting for one authenticated batch.")
                 # Keep the first outgoing offer waiting while the incoming slot completes.
                 wait_log(first, b"Authenticated offer")
@@ -64,6 +69,8 @@ def main():
                 _, log = queue.communicate(timeout=15)
                 assert first.returncode == second.returncode == queue.returncode == 0, (rx1, rx2, log)
                 assert b"Queue finished with 0 failed jobs" in log, log
+        history = subprocess.run([binary, "history"], env=env, capture_output=True, check=True)
+        assert history.stderr.splitlines() == [b"send ok", b"send ok", b"receive ok"], history.stderr
         for destination in destinations:
             assert sha256(destination / source.name) == sha256(source)
 

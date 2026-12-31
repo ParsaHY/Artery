@@ -9,8 +9,15 @@ pub fn open(path: str, exclusive: bool = true) -> std.os.DirFd
     try {
         let directory = artery.transfer.open_directory(path)?;
         errdefer std.os.DirFd.close_quiet(move directory);
-        let status = artery.platform_directory.Linux.lock_private(directory.raw_fd(), if exclusive { 1u32 } else { 0u32 });
-        if status < 0i32 { fail std.sys.io_of(-status, "") };
+        let start = std.perf.now_ns();
+        loop {
+            let status = artery.platform_directory.Linux.lock_private(directory.raw_fd(), if exclusive { 1u32 } else { 0u32 });
+            if status == 0i32 { break };
+            if status != -std.os.EAGAIN || std.perf.now_ns() - start >= 1000000000u64 {
+                fail std.sys.io_of(-status, "")
+            };
+            let _ = std.os.term_poll(-1i32, 0i16, 20i32);
+        };
         move directory
     } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, ""),
