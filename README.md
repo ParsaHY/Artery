@@ -199,3 +199,22 @@ Use `ARTERY_VISIBILITY=hidden` to suppress receiver advertisement while
 leaving manual connections available. Avahi can browse IPv4 and IPv6
 across available interfaces. IPv6 transfer has been exercised over WSL2
 loopback. Discovery on physical LANs still requires validation.
+
+### Local preferences, trusted peers, and history
+
+Set `ARTERY_CONFIG_DIR` to a dedicated owner-only directory. Use
+`preferences set KEY VALUE` for `download-dir`, `device-name`, `visibility`,
+or `history-limit`. The corresponding environment overrides still take
+precedence. Use `preferences show` to inspect saved values and
+`preferences reset` to clear them without touching received files, pins, or
+history. History is opt-in with a limit from 1 to 32 outcomes. Use
+`history clear` to delete past outcomes or set the limit to 0 to turn it off.
+
+Enroll a named peer with `trust add NAME CERT VERIFIED_SHA256` after
+verifying the certificate fingerprint independently. Use `@NAME` in
+place of a trust record filename, `trust list` to view names, and
+`trust remove NAME` to remove a named pin and its auto-accept policy.
+An already running transfer can finish using the certificate it has
+authenticated. `trust-policy TRUST_RECORD on` opts that pinned certificate
+into automatic acceptance for batch offers. `trust-policy TRUST_RECORD off`
+revokes automatic acceptance. Manual approval is the default.

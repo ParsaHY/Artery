@@ -1,6 +1,6 @@
 namespace artery
 
-priv layer TerminalProgress: transfer.Progress needs { std.sys.Stdio } {
+priv layer TerminalProgress: transfer.Progress needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, platform_directory.Linux } {
     fn update(done: u64, total: u64, bytes_per_second: f64) {
         let percentage = if total == 0u64 { 100u64 } else {
             (100.0 * (done.to_f64() / total.to_f64())).to_u64()
@@ -35,6 +35,17 @@ priv layer TerminalProgress: transfer.Progress needs { std.sys.Stdio } {
         std.sys.Stdio.eprintln("Authenticated offer for ${count} files. Enter yes to accept or press Enter to reject within 10 seconds.");
     }
 
+    fn auto_accept(trusted: [u8]) -> bool {
+        let allowed = try { local_state.allow_auto_accept(trusted)? } catch {
+            _ => {
+                std.sys.Stdio.eprintln("Could not read auto-accept policy. Manual approval required.");
+                false
+            },
+        };
+        if allowed { std.sys.Stdio.eprintln("Accepted by the authenticated peer's local auto-accept policy.") };
+        allowed
+    }
+
     fn verifying(total: u64) {
         std.sys.Stdio.eprintln("Verifying: ${total}/${total} bytes (100%)");
     }
@@ -44,6 +55,10 @@ priv fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Controlled mutual TLS prototype. Use synthetic data on an isolated network.");
     std.sys.Stdio.eprintln("Usage: artery discover");
     std.sys.Stdio.eprintln("       artery clear-diagnostics");
+    std.sys.Stdio.eprintln("       artery preferences show|reset|set KEY VALUE");
+    std.sys.Stdio.eprintln("       artery history [clear]");
+    std.sys.Stdio.eprintln("       artery trust-policy TRUST_RECORD [on|off]");
+    std.sys.Stdio.eprintln("       artery trust list|add NAME CERT VERIFIED_SHA256|remove NAME");
     std.sys.Stdio.eprintln("       artery send IP PORT SOURCE CERT KEY TRUST_RECORD");
     std.sys.Stdio.eprintln("       artery send-batch IP PORT CERT KEY TRUST_RECORD SOURCE [SOURCE ...]");
     std.sys.Stdio.eprintln("       artery send-recoverable IP PORT CERT KEY TRUST_RECORD SOURCE");
@@ -105,6 +120,9 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net
     if args.len() == 1u64 && args[0] == "--help" {
         usage();
         return 0u8
+    };
+    if args.len() > 0u64 && (args[0] == "preferences" || args[0] == "history" || args[0] == "trust-policy" || args[0] == "trust") {
+        return run_settings(args)?
     };
     if args.len() == 1u64 && args[0] == "clear-diagnostics" {
         let .Some(path) = (try std.os.env("ARTERY_DIAGNOSTICS_DIR")).ok() else {
@@ -175,7 +193,7 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Net
         return 1u8
     };
     if platform_tls.Linux.init() != 0i32 { fail transfer.Problem.TlsFailed };
-    let trusted = std.sys.Fs.read_regular_bounded_nofollow(args[6], 65536u64)?;
+    let trusted = local_state.trust_record(args[6])?;
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?;
     defer { let _ = try std.sys.Signals.close(move watcher); };
     let count = if send {
@@ -203,7 +221,7 @@ priv fn run_batch(args: Vec<str>) -> u8
         return report_error("Use a numeric unicast IP address and a port from 1 to 65535. Link-local IPv6 requires a numeric interface index.")
     };
     let conflict: transfer.Collision = .Rename;
-    let name = (try std.os.env("ARTERY_DEVICE_NAME")).ok();
+    let name: Option<str> = if send { .None } else { local_state.effective("device-name", "ARTERY_DEVICE_NAME")? };
     if !send {
         let index = 7u64;
         if index < args.len() && args[index] != "--name" {
@@ -223,7 +241,7 @@ priv fn run_batch(args: Vec<str>) -> u8
         };
     };
     if !send {
-        if (try std.os.env("ARTERY_VISIBILITY")).ok() is .Some(visibility) {
+        if local_state.effective("visibility", "ARTERY_VISIBILITY")? is .Some(visibility) {
             if visibility == "hidden" {
                 name = .None;
             } else if visibility != "discoverable" {
@@ -232,9 +250,9 @@ priv fn run_batch(args: Vec<str>) -> u8
         };
     };
     if platform_tls.Linux.init() != 0i32 { fail transfer.Problem.TlsFailed };
-    let trusted = std.sys.Fs.read_regular_bounded_nofollow(args[if send { 5u64 } else { 6u64 }], 65536u64)?;
+    let trusted = local_state.trust_record(args[if send { 5u64 } else { 6u64 }])?;
     let directory = if !send && args[3] == "--default" {
-        let .Some(path) = (try std.os.env("ARTERY_DOWNLOAD_DIR")).ok() else {
+        let .Some(path) = local_state.effective("download-dir", "ARTERY_DOWNLOAD_DIR")? else {
             return report_error("Set ARTERY_DOWNLOAD_DIR or supply a destination directory.")
         };
         if path == "" { return report_error("ARTERY_DOWNLOAD_DIR is empty.") };
@@ -292,6 +310,7 @@ pub fn main() -> u8 {
             transfer.Problem.UnexpectedReply => report_error("Peer returned an unexpected transfer status."),
             transfer.Problem.ExtraPayload => report_error("Peer sent more bytes than declared."),
             transfer.Problem.TlsFailed => report_error("TLS authentication or encrypted I/O failed."),
+            transfer.Problem.InvalidSettings => report_error("Invalid local configuration record."),
             transfer.Problem.CheckpointMismatch => report_error("Recovery checkpoint does not match this offer or its staged data."),
             transfer.Problem.IntegrityFailed => report_error("Received data did not match the SHA-256 digest."),
             transfer.Problem.InvalidDestination => report_error("Destination must be an ordinary file path without symlinks or parent traversal."),
@@ -313,6 +332,22 @@ pub fn main() -> u8 {
                     diagnostic(path, .Some("${operation} ${result}\n"))?
                 } catch {
                     _ => { std.sys.Stdio.eprintln("Could not save the local diagnostic record."); },
+                };
+            };
+        };
+        if args.len() > 0u64 {
+            let operation: Option<str> = match args[0] {
+                "send" | "send-batch" | "send-tree" | "send-recoverable" => .Some("send"),
+                "receive" | "receive-batch" => .Some("receive"),
+                _ => .None,
+            };
+            if operation is .Some(kind) {
+                if (try std.os.env("ARTERY_CONFIG_DIR")).ok() is .Some(path) {
+                    try {
+                        record_history(path, kind, status)?
+                    } catch {
+                        _ => std.sys.Stdio.eprintln("Could not save local transfer history."),
+                    };
                 };
             };
         };
@@ -354,4 +389,105 @@ priv fn diagnostic(path: str, entry: Option<str>) needs { std.sys.Fs, std.os.Lib
 priv fn report_error(message: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(message);
     1u8
+}
+
+priv fn run_settings(args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.os.Libc, platform_directory.Linux, platform_tls.Linux }
+    fails { transfer.Problem, std.sys.IoError } {
+    let .Some(path) = (try std.os.env("ARTERY_CONFIG_DIR")).ok() else {
+        return report_error("Set ARTERY_CONFIG_DIR to a dedicated owner-only configuration directory.")
+    };
+    let policy_pin: Option<std.bytes.Bytes> = if args[0] == "trust-policy" {
+        if args.len() < 2u64 || args.len() > 3u64 { usage(); return 1u8 };
+        .Some(local_state.trust_record(args[1])?)
+    } else { .None };
+    let directory = local_state.open(path)?;
+    defer std.os.DirFd.close_quiet(move directory);
+    if args[0] == "history" {
+        if args.len() == 2u64 && args[1] == "clear" {
+            local_state.remove(directory, "history")?;
+        } else if args.len() == 1u64 {
+            if local_state.read(directory, "history", 1024u64)? is .Some(bytes) {
+                let text = std.text.from_utf8_lossy(bytes.view_of());
+                for line in std.text.split(text, "\n") {
+                    if local_state.valid_history_entry(line) { std.sys.Stdio.eprintln(line) };
+                };
+            };
+        } else { usage(); return 1u8 };
+        return 0u8
+    };
+    if args[0] == "trust" {
+        return manage_trust(directory, args)?
+    };
+    if policy_pin is .Some(trusted) {
+        if platform_tls.Linux.validate_peer(trusted) != 1i32 {
+            return report_error("A single valid peer certificate is required.")
+        };
+        let name = local_state.policy_name(trusted);
+        if args.len() == 2u64 {
+            let record = local_state.read(directory, name, 3u64)?;
+            let enabled = if record is .Some(content) { content.view_of() == b"v1\n" } else { false };
+            std.sys.Stdio.eprintln(if enabled { "Auto-accept enabled." } else { "Auto-accept disabled." });
+        } else if args[2] == "on" {
+            local_state.write(directory, name, b"v1\n")?;
+        } else if args[2] == "off" {
+            local_state.remove(directory, name)?;
+        } else { usage(); return 1u8 };
+        return 0u8
+    };
+    let keys = ["download-dir", "device-name", "visibility", "history-limit"];
+    if args.len() == 2u64 && args[1] == "show" {
+        for key in keys {
+            let value = local_state.preference(directory, key)?.unwrap_or("(default)");
+            std.sys.Stdio.eprintln("${key}=${std.text.escape_term_hazards(value)}");
+        };
+    } else if args.len() == 2u64 && args[1] == "reset" {
+        for key in keys { local_state.remove(directory, "pref-${key}")? };
+    } else if args.len() == 4u64 && args[1] == "set" {
+        let key = args[2];
+        let value = args[3];
+        if !local_state.valid_preference(key, value) { return report_error("Invalid preference value or name.") };
+        let record = std.text.into_bytes("v1\n${value}");
+        local_state.write(directory, "pref-${key}", record)?;
+        if key == "history-limit" {
+            let limit = (try std.num.parse_u64(value)).ok().unwrap_or(0u64);
+            local_state.update_history(directory, .None, limit)?;
+        };
+    } else { usage(); return 1u8 };
+    0u8
+}
+
+priv fn record_history(path: str, operation: str, status: u8)
+    needs { std.sys.Fs, std.os.Libc, platform_directory.Linux } fails { transfer.Problem, std.sys.IoError } {
+    let directory = local_state.open(path)?;
+    defer std.os.DirFd.close_quiet(move directory);
+    let .Some(retention) = local_state.preference(directory, "history-limit")? else { return };
+    let limit = (try std.num.parse_u64(retention)).ok().unwrap_or(0u64);
+    let result = if status == 0u8 { "ok" } else { "failed" };
+    local_state.update_history(directory, .Some("${operation} ${result}"), limit)?;
+}
+
+priv fn manage_trust(directory: std.os.DirFd, args: Vec<str>) -> u8
+    needs { std.sys.Stdio, std.sys.Fs, std.os.Libc, platform_directory.Linux, platform_tls.Linux }
+    fails { std.sys.IoError } {
+    if args.len() == 2u64 && args[1] == "list" {
+        for name in local_state.peer_names(directory)? {
+            std.sys.Stdio.eprintln("@${name}");
+        };
+    } else if args.len() >= 3u64 && local_state.valid_peer_name(args[2]) {
+        let name = "peer-${args[2]}";
+        if args.len() == 5u64 && args[1] == "add" {
+            let cert = std.sys.Fs.read_regular_bounded_nofollow(args[3], 65536u64)?;
+            if platform_tls.Linux.validate_peer(cert) != 1i32 || std.enc.hex_32(std.crypto.sha256(cert)) != args[4] {
+                return report_error("Enrollment requires a peer certificate matching the independently verified SHA-256.")
+            };
+            local_state.write(directory, name, cert, false)?;
+        } else if args.len() == 3u64 && args[1] == "remove" {
+            if local_state.read(directory, name, 65536u64)? is .Some(cert) {
+                local_state.remove(directory, local_state.policy_name(cert))?;
+                local_state.remove(directory, name)?;
+            };
+        } else { usage(); return 1u8 };
+    } else { usage(); return 1u8 };
+    0u8
 }

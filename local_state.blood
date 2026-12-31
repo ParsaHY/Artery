@@ -1,0 +1,202 @@
+namespace artery.local_state
+
+const MAX_VALUE: u64 = 4096u64;
+const HISTORY_MAX: u64 = 32u64;
+
+pub fn open(path: str) -> std.os.DirFd
+    needs { std.os.Libc, artery.platform_directory.Linux } fails { artery.transfer.Problem, std.sys.IoError } {
+    if path == "" { fail artery.transfer.Problem.InvalidDestination };
+    try {
+        let directory = artery.transfer.open_directory(path)?;
+        errdefer std.os.DirFd.close_quiet(move directory);
+        let status = artery.platform_directory.Linux.lock_private(directory.raw_fd());
+        if status < 0i32 { fail std.sys.io_of(-status, "") };
+        move directory
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+        _ => ?,
+    }
+}
+
+pub fn read(directory: std.os.DirFd, name: str, limit: u64) -> Option<std.bytes.Bytes>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = directory.raw_fd();
+    try {
+        .Some(std.sys.Fs.read_regular_bounded_nofollow("/proc/self/fd/${fd}/${name}", limit)?)
+    } catch {
+        error => {
+            if !(error.kind is .NotFound) { fail error };
+            .None
+        },
+    }
+}
+
+pub fn write(directory: std.os.DirFd, name: str, content: [u8], replace: bool = true)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = directory.raw_fd();
+    let target = std.path.OsPath.from_str("/proc/self/fd/${fd}/${name}");
+    let staging = std.sys.AtomicFile.create_os(target, 384u32)?;
+    let (temporary, file) = std.sys.AtomicFile.into_parts(move staging);
+    defer { let _ = try std.sys.Fs.remove_os(temporary); };
+    {
+        errdefer std.sys.Fs.close_quiet(move file);
+        std.sys.Fs.write_all(file, content)?;
+        std.sys.Fs.sync(file, .Ordered)?;
+    };
+    std.sys.Fs.close(move file)?;
+    if replace {
+        std.sys.Fs.rename_os(temporary, target)?;
+    } else {
+        std.sys.Fs.link_os(temporary, target)?;
+    };
+    try { std.os.DirFd.sync(directory)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, ""),
+    };
+}
+
+pub fn remove(directory: std.os.DirFd, name: str)
+    needs { std.os.Libc } fails { std.sys.IoError } {
+    try {
+        std.os.DirFd.unlink_at(directory, name, 0i32)?;
+        std.os.DirFd.sync(directory)?;
+    } catch {
+        std.os.Errno { code } => if code != std.os.ENOENT { fail std.sys.io_of(code, "") },
+    };
+}
+
+pub fn valid_preference(key: str, value: str) -> bool {
+    let bytes = std.text.into_bytes(value.clone());
+    if bytes.len() == 0u64 || bytes.len() > MAX_VALUE - 3u64 { return false };
+    for byte in bytes.view_of() {
+        if byte < 32u8 || byte == 127u8 { return false };
+    };
+    match key {
+        "visibility" => value == "hidden" || value == "discoverable",
+        "device-name" => bytes.len() <= 63u64,
+        "download-dir" => std.text.starts_with(value, "/"),
+        "history-limit" => {
+            let .Some(count) = (try std.num.parse_u64(value)).ok() else { return false };
+            count <= HISTORY_MAX
+        },
+        _ => false,
+    }
+}
+
+pub fn preference(directory: std.os.DirFd, key: str) -> Option<str>
+    needs { std.sys.Fs } fails { artery.transfer.Problem, std.sys.IoError } {
+    let .Some(bytes) = read(directory, "pref-${key}", MAX_VALUE)? else { return .None };
+    if bytes.len() < 4u64 || bytes.view_range(0u64, 3u64) != b"v1\n" { fail artery.transfer.Problem.InvalidSettings };
+    let .Some(value) = (try std.text.from_utf8_slice(bytes.view_range(3u64, bytes.len()))).ok()
+        else { fail artery.transfer.Problem.InvalidSettings };
+    if !valid_preference(key, value) { fail artery.transfer.Problem.InvalidSettings };
+    .Some(value)
+}
+
+pub fn effective(key: str, environment: str) -> Option<str>
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, artery.platform_directory.Linux }
+    fails { artery.transfer.Problem, std.sys.IoError } {
+    let value = (try std.os.env(environment)).ok();
+    if value.is_some() { return value };
+    let .Some(path) = (try std.os.env("ARTERY_CONFIG_DIR")).ok() else { return .None };
+    let directory = open(path)?;
+    defer std.os.DirFd.close_quiet(move directory);
+    preference(directory, key)?
+}
+
+pub fn allow_auto_accept(trusted: [u8]) -> bool
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, artery.platform_directory.Linux }
+    fails { artery.transfer.Problem, std.sys.IoError } {
+    let .Some(path) = (try std.os.env("ARTERY_CONFIG_DIR")).ok() else { return false };
+    let directory = open(path)?;
+    defer std.os.DirFd.close_quiet(move directory);
+    let .Some(record) = read(directory, policy_name(trusted), 3u64)? else { return false };
+    record.view_of() == b"v1\n"
+}
+
+pub fn policy_name(trusted: [u8]) -> str {
+    let hex = std.enc.hex_32(std.crypto.sha256(trusted));
+    "auto-${hex}"
+}
+
+pub fn valid_history_entry(line: str) -> bool {
+    line == "send ok" || line == "send failed" || line == "receive ok" || line == "receive failed"
+}
+
+pub fn update_history(directory: std.os.DirFd, new_entry: Option<str>, limit: u64)
+    needs { std.os.Libc, std.sys.Fs } fails { std.sys.IoError } {
+    if limit == 0u64 {
+        remove(directory, "history")?;
+        return
+    };
+    let output = std.bytes.Bytes.with_capacity(1024u64);
+    let count = 0u64;
+    if new_entry is .Some(entry) {
+        output.push_str(entry);
+        output.push_byte(10u8);
+        count = 1u64;
+    };
+    if read(directory, "history", 1024u64)? is .Some(previous) {
+        let text = std.text.from_utf8_lossy(previous.view_of());
+        for line in std.text.split(text, "\n") {
+            if count >= limit { break };
+            if valid_history_entry(line) {
+                output.push_str(line);
+                output.push_byte(10u8);
+                count = count + 1u64;
+            };
+        };
+    };
+    write(directory, "history", output)?;
+}
+
+pub fn valid_peer_name(name: str) -> bool {
+    let bytes = std.text.into_bytes(name.clone());
+    if bytes.len() == 0u64 || bytes.len() > 63u64 { return false };
+    for byte in bytes.view_of() {
+        if !(byte >= 48u8 && byte <= 57u8) && !(byte >= 65u8 && byte <= 90u8) &&
+            !(byte >= 97u8 && byte <= 122u8) && byte != 45u8 && byte != 95u8 {
+            return false
+        };
+    };
+    true
+}
+
+pub fn trust_record(reference: str) -> std.bytes.Bytes
+    needs { std.os.Libc, std.sys.Fs, std.sys.Env, artery.platform_directory.Linux }
+    fails { artery.transfer.Problem, std.sys.IoError } {
+    if !std.text.starts_with(reference, "@") {
+        return std.sys.Fs.read_regular_bounded_nofollow(reference, 65536u64)?
+    };
+    let bytes = std.text.into_bytes(reference.clone());
+    let name = std.text.from_utf8_lossy(bytes.view_range(1u64, bytes.len()));
+    if !valid_peer_name(name) { fail artery.transfer.Problem.InvalidSettings };
+    let .Some(path) = (try std.os.env("ARTERY_CONFIG_DIR")).ok() else { fail artery.transfer.Problem.InvalidSettings };
+    let directory = open(path)?;
+    defer std.os.DirFd.close_quiet(move directory);
+    let .Some(record) = read(directory, "peer-${name}", 65536u64)? else { fail std.sys.io(.NotFound, "") };
+    record
+}
+
+pub fn peer_names(directory: std.os.DirFd) -> Vec<str>
+    needs { artery.platform_directory.Linux } fails { std.sys.IoError } {
+    let capacity = 32768u64;
+    let bytes = std.bytes.Bytes.with_capacity(capacity);
+    bytes.resize(capacity, 0u8);
+    let length = artery.platform_directory.Linux.names(directory.raw_fd(), mut bytes.slice_mut(0u64, capacity));
+    if length < 0i32 { fail std.sys.io_of(-length, "") };
+    let names: Vec<str> = Vec.new();
+    let start = 0u64;
+    let index = 0u64;
+    while index < length.to_u64() {
+        if bytes.view_of()[index] == 0u8 {
+            if index > start + 5u64 && bytes.view_range(start, start + 5u64) == b"peer-" {
+                let name = std.text.from_utf8_lossy(bytes.view_range(start + 5u64, index));
+                if valid_peer_name(name) { names.push(name) };
+            };
+            start = index + 1u64;
+        };
+        index = index + 1u64;
+    };
+    names.sort();
+    names
+}

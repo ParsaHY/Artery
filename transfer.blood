@@ -11,6 +11,7 @@ pub service Progress {
     fn file_offer(index: u64, name: str, size: u64);
     fn file_result(index: u64, result: FileResult);
     fn prompt(count: u64);
+    fn auto_accept(trusted: [u8]) -> bool;
 }
 
 pub enum FileResult {
@@ -31,6 +32,7 @@ pub enum Problem {
     TlsFailed,
     IntegrityFailed,
     CheckpointMismatch,
+    InvalidSettings,
     InvalidDestination,
     Skipped,
     Rejected,
@@ -541,7 +543,7 @@ pub fn receive_batch(listener: std.os.Fd, root_path: str, recovery: Option<str>,
         return receive_recoverable(peer, session, mut buffer, directory, state_path, trusted, offered_at, watcher)?
     };
     if artery.protocol.tree_count(buffer.view_of()) is .Some(count) {
-        return receive_tree(peer, session, mut buffer, directory, count, offered_at, conflict, watcher)?
+        return receive_tree(peer, session, mut buffer, directory, count, offered_at, conflict, trusted, watcher)?
     };
     let .Some(count) = artery.protocol.batch_count(buffer.view_of()) else { fail Problem.InvalidOffer };
     let offers: Vec<FileOffer> = Vec.new();
@@ -562,8 +564,9 @@ pub fn receive_batch(listener: std.os.Fd, root_path: str, recovery: Option<str>,
         index = index + 1u64;
         Progress.file_offer(index, offer.name, offer.size);
     };
-    Progress.prompt(count);
-    if !authorize_batch(watcher)? {
+    let auto_accept = Progress.auto_accept(trusted);
+    if !auto_accept { Progress.prompt(count) };
+    if !auto_accept && !authorize_batch(watcher)? {
         reply(peer, session, mut buffer, artery.protocol.REJECTED, watcher)?;
         fail Problem.Rejected
     };
@@ -835,7 +838,7 @@ priv fn checked_tree_destination(root: std.os.DirFd, destination: TreeDestinatio
     move directory
 }
 
-priv fn receive_tree(peer: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, directory: std.os.DirFd, count: u64, offered_at: u64, conflict: Collision, watcher: std.sys.SignalWatcher) -> BatchResult
+priv fn receive_tree(peer: std.os.Fd, session: artery.platform_tls.Session, mut buffer: std.bytes.Bytes, directory: std.os.DirFd, count: u64, offered_at: u64, conflict: Collision, trusted: [u8], watcher: std.sys.SignalWatcher) -> BatchResult
     needs { std.sys.Fs, std.sys.Signals, std.os.Libc, Progress, artery.platform_tls.Linux } fails { Problem, std.sys.IoError } {
     let entries = read_tree_entries(peer, session, mut buffer, count, offered_at, watcher)?;
     let root = directory.raw_fd();
@@ -852,8 +855,9 @@ priv fn receive_tree(peer: std.os.Fd, session: artery.platform_tls.Session, mut 
         index = index + 1u64;
         Progress.file_offer(index, path, entry.size);
     };
-    Progress.prompt(count);
-    if !authorize_batch(watcher)? {
+    let auto_accept = Progress.auto_accept(trusted);
+    if !auto_accept { Progress.prompt(count) };
+    if !auto_accept && !authorize_batch(watcher)? {
         reply(peer, session, mut buffer, artery.protocol.REJECTED, watcher)?;
         fail Problem.Rejected
     };
@@ -1101,8 +1105,9 @@ priv fn receive_recoverable(peer: std.os.Fd, session: artery.platform_tls.Sessio
     let offset = if has_record { std.bytes.load_u64_be(record.view_of(), 32u64) } else { 0u64 };
     if offset > size { fail Problem.CheckpointMismatch };
     Progress.file_offer(1u64, name, size);
-    Progress.prompt(1u64);
-    if !authorize_batch(watcher)? {
+    let auto_accept = Progress.auto_accept(trusted);
+    if !auto_accept { Progress.prompt(1u64) };
+    if !auto_accept && !authorize_batch(watcher)? {
         reply(peer, session, mut buffer, artery.protocol.REJECTED, watcher)?;
         fail Problem.Rejected
     };

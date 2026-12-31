@@ -49,3 +49,6 @@
 *.pfx
 .env
 .env.local
+
+# Python test bytecode
+__pycache__/
