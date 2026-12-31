@@ -3,13 +3,13 @@ namespace artery.local_state
 const MAX_VALUE: u64 = 4096u64;
 const HISTORY_MAX: u64 = 32u64;
 
-pub fn open(path: str) -> std.os.DirFd
+pub fn open(path: str, exclusive: bool = true) -> std.os.DirFd
     needs { std.os.Libc, artery.platform_directory.Linux } fails { artery.transfer.Problem, std.sys.IoError } {
     if path == "" { fail artery.transfer.Problem.InvalidDestination };
     try {
         let directory = artery.transfer.open_directory(path)?;
         errdefer std.os.DirFd.close_quiet(move directory);
-        let status = artery.platform_directory.Linux.lock_private(directory.raw_fd());
+        let status = artery.platform_directory.Linux.lock_private(directory.raw_fd(), if exclusive { 1u32 } else { 0u32 });
         if status < 0i32 { fail std.sys.io_of(-status, "") };
         move directory
     } catch {
@@ -98,7 +98,7 @@ pub fn effective(key: str, environment: str) -> Option<str>
     let value = (try std.os.env(environment)).ok();
     if value.is_some() { return value };
     let .Some(path) = (try std.os.env("ARTERY_CONFIG_DIR")).ok() else { return .None };
-    let directory = open(path)?;
+    let directory = open(path, false)?;
     defer std.os.DirFd.close_quiet(move directory);
     preference(directory, key)?
 }
@@ -107,7 +107,7 @@ pub fn allow_auto_accept(trusted: [u8]) -> bool
     needs { std.os.Libc, std.sys.Fs, std.sys.Env, artery.platform_directory.Linux }
     fails { artery.transfer.Problem, std.sys.IoError } {
     let .Some(path) = (try std.os.env("ARTERY_CONFIG_DIR")).ok() else { return false };
-    let directory = open(path)?;
+    let directory = open(path, false)?;
     defer std.os.DirFd.close_quiet(move directory);
     let .Some(record) = read(directory, policy_name(trusted), 3u64)? else { return false };
     record.view_of() == b"v1\n"
@@ -167,12 +167,20 @@ pub fn trust_record(reference: str) -> std.bytes.Bytes
     if !std.text.starts_with(reference, "@") {
         return std.sys.Fs.read_regular_bounded_nofollow(reference, 65536u64)?
     };
+    let .Some(path) = (try std.os.env("ARTERY_CONFIG_DIR")).ok() else { fail artery.transfer.Problem.InvalidSettings };
+    let directory = open(path, false)?;
+    defer std.os.DirFd.close_quiet(move directory);
+    trust_from(directory, reference)?
+}
+
+pub fn trust_from(directory: std.os.DirFd, reference: str) -> std.bytes.Bytes
+    needs { std.sys.Fs } fails { artery.transfer.Problem, std.sys.IoError } {
+    if !std.text.starts_with(reference, "@") {
+        return std.sys.Fs.read_regular_bounded_nofollow(reference, 65536u64)?
+    };
     let bytes = std.text.into_bytes(reference.clone());
     let name = std.text.from_utf8_lossy(bytes.view_range(1u64, bytes.len()));
     if !valid_peer_name(name) { fail artery.transfer.Problem.InvalidSettings };
-    let .Some(path) = (try std.os.env("ARTERY_CONFIG_DIR")).ok() else { fail artery.transfer.Problem.InvalidSettings };
-    let directory = open(path)?;
-    defer std.os.DirFd.close_quiet(move directory);
     let .Some(record) = read(directory, "peer-${name}", 65536u64)? else { fail std.sys.io(.NotFound, "") };
     record
 }

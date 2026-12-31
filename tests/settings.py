@@ -51,13 +51,20 @@ def main():
         assert result[:2] == (0, 0) and b"auto-accept policy" in result[2], result
         assert (destination / source.name).read_bytes() == b"test"
 
-        command("trust", "remove", "sender")
+        with batch_receiver(binary, "--default", (*receiver[:2], "@sender"), env=env) as (incoming, port):
+            command("trust", "remove", "sender")
+            outgoing = subprocess.run([binary, "send-batch", BATCH_LOOPBACK, str(port), *sender, source],
+                                      capture_output=True, timeout=15)
+            _, output = incoming.communicate(b"yes\n", timeout=15)
+            assert incoming.returncode == outgoing.returncode == 1, (output, outgoing.stderr)
+            assert not (destination / "file.1").exists()
+
         assert not command("trust", "list")
         assert b"disabled" in command("trust-policy", receiver[2])
         result = send(b"no\n")
         assert result[:2] == (1, 1) and b"Enter yes" in result[2], result
 
-        assert command("history").splitlines() == [b"receive failed", b"receive ok"]
+        assert command("history").splitlines() == [b"receive failed", b"receive failed"]
         command("history", "clear")
         assert not command("history")
         command("preferences", "reset")

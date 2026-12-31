@@ -2,13 +2,15 @@
 
 import hashlib
 import os
+import socket
 from pathlib import Path
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 
-from loopback import BATCH_LOOPBACK, batch_receiver, enroll, identity, peer, sha256
+from loopback import BATCH_LOOPBACK, batch_receiver, enroll, identity, peer, run, sha256
 from relay import relay
 
 
@@ -65,7 +67,7 @@ def main():
         assert not list(destination.iterdir())
         assert (state / "checkpoint").stat().st_mode & 0o777 == 0o600
         assert (state / "payload").stat().st_mode & 0o777 == 0o600
-        assert struct.unpack_from(">Q", (state / "checkpoint").read_bytes(), 32)[0] == checkpoint
+        assert struct.unpack_from(">Q", (state / "checkpoint").read_bytes(), 40)[0] == checkpoint
 
         stranger = (*identity(root, "stranger"), sender[2])
         stranger_pin = root / "stranger-pin.pem"
@@ -102,6 +104,7 @@ def main():
         retry_state.mkdir(mode=0o700)
         retry_destination = root / "retry-receive"
         retry_destination.mkdir()
+        (retry_destination / source.name).write_bytes(b"existing file")
         retry_env = {**env, "ARTERY_RECOVERY_DIR": str(retry_state), "ARTERY_RECOVERY_RETRY": "1"}
         with batch_receiver(binary, retry_destination, receiver, env=retry_env) as (incoming, port):
             with relay(port, drop_after=checkpoint + 65536) as (relay_port, _):
@@ -112,7 +115,42 @@ def main():
                 assert incoming.returncode == outgoing.returncode == 0, (receive_log, send_log)
                 assert b"Recovery connection attempt 2" in receive_log and b"Recovery connection attempt 2" in send_log
                 assert f"{checkpoint}/{size}".encode() in send_log
-        assert sha256(retry_destination / source.name) == sha256(source)
+        renamed = retry_destination / f"{source.name}.1"
+        assert sha256(renamed) == sha256(source)
+        assert (retry_destination / source.name).read_bytes() == b"existing file"
+        assert reconnect(binary, retry_destination, sender, receiver, source, retry_env)[:2] == (0, 0)
+        subprocess.run([binary, "clear-recovery"], env=retry_env, check=True)
+        assert not list(retry_state.iterdir())
+        assert sha256(renamed) == sha256(source)
+
+        crash_state = root / "crash-state"
+        crash_state.mkdir(mode=0o700)
+        crash_destination = root / "crash-receive"
+        crash_destination.mkdir()
+        crash_env = {**env, "ARTERY_RECOVERY_DIR": str(crash_state)}
+        with batch_receiver(binary, crash_destination, receiver, env=crash_env) as (incoming, port):
+            with peer(port, receiver[0], sender[:2], BATCH_LOOPBACK) as connection:
+                connection.sendall(manifest)
+                incoming.stdin.write(b"yes\n")
+                incoming.stdin.flush()
+                assert read_exact(connection, 41)[0] == 1
+                connection.sendall(source_data[:checkpoint + 10000])
+                deadline = time.monotonic() + 5
+                while struct.unpack_from(">Q", (crash_state / "checkpoint").read_bytes(), 40)[0] != checkpoint:
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                incoming.kill()
+                incoming.wait(timeout=5)
+        assert not list(crash_destination.iterdir())
+        assert reconnect(binary, crash_destination, sender, receiver, source, crash_env)[:2] == (0, 0)
+        assert sha256(crash_destination / source.name) == sha256(source)
+
+        with socket.socket() as bound:
+            bound.bind((BATCH_LOOPBACK, 0))
+            port = str(bound.getsockname()[1])
+            log = run(binary, "send-recoverable", BATCH_LOOPBACK, port, *sender, source, success=False)
+            assert log.count(b"Recovery connection attempt") == 2
+            assert b"Recovery connections exhausted" in log
 
     print("Checkpoint interruption, source and staged-data rejection, resume, automatic retry and completion replay passed")
 

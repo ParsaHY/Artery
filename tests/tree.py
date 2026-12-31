@@ -33,8 +33,11 @@ def main():
         payload = source / "nested" / "café.bin"
         payload.write_bytes(bytes(range(256)) * 1053)
         timestamp = 1_699_999_999_123_456_789
-        for path in (source, source / "nested", source / "nested" / "empty", payload):
+        before_epoch = -123_456_789
+        empty_dir = source / "nested" / "empty"
+        for path in (source, source / "nested", payload):
             os.utime(path, ns=(timestamp, timestamp))
+        os.utime(empty_dir, ns=(before_epoch, before_epoch))
         destination = root / "receive"
         destination.mkdir()
 
@@ -45,7 +48,8 @@ def main():
             saved = destination / name
             assert sha256(saved / "nested" / payload.name) == sha256(payload)
             for path in (saved, saved / "nested", saved / "nested" / "empty", saved / "nested" / payload.name):
-                assert path.stat().st_mtime_ns == timestamp, path
+                expected = before_epoch if path.name == "empty" else timestamp
+                assert path.stat().st_mtime_ns == expected, path
         log = transfer(binary, destination, sender, receiver, source, "--skip")
         assert b"0 completed, 4 skipped" in log, log
 

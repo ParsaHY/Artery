@@ -35,6 +35,12 @@ priv layer TerminalProgress: transfer.Progress needs { std.sys.Stdio, std.sys.Fs
         std.sys.Stdio.eprintln("Authenticated offer for ${count} files. Enter yes to accept or press Enter to reject within 10 seconds.");
     }
 
+    fn trust_current(reference: str, trusted: [u8]) -> bool {
+        try { local_state.trust_record(reference)?.view_of() == trusted } catch {
+            _ => false,
+        }
+    }
+
     fn auto_accept(trusted: [u8]) -> bool {
         let allowed = try { local_state.allow_auto_accept(trusted)? } catch {
             _ => {
@@ -44,6 +50,12 @@ priv layer TerminalProgress: transfer.Progress needs { std.sys.Stdio, std.sys.Fs
         };
         if allowed { std.sys.Stdio.eprintln("Accepted by the authenticated peer's local auto-accept policy.") };
         allowed
+    }
+
+    fn first_payload(elapsed_ns: u64) {
+        if (try std.os.env("ARTERY_STATS")).ok() == .Some("1") {
+            std.sys.Stdio.eprintln("Accepted-to-data ns: ${elapsed_ns}");
+        };
     }
 
     fn retry(attempt: u64) { std.sys.Stdio.eprintln("Recovery connection attempt ${attempt} of 3.") }
@@ -57,6 +69,7 @@ priv fn usage() needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("Controlled mutual TLS prototype. Use synthetic data on an isolated network.");
     std.sys.Stdio.eprintln("Usage: artery discover");
     std.sys.Stdio.eprintln("       artery clear-diagnostics");
+    std.sys.Stdio.eprintln("       artery clear-recovery");
     std.sys.Stdio.eprintln("       artery queue BATCH_COMMAND ... [--next BATCH_COMMAND ...]");
     std.sys.Stdio.eprintln("       artery preferences show|reset|set KEY VALUE");
     std.sys.Stdio.eprintln("       artery history [clear]");
@@ -127,6 +140,13 @@ priv fn run(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sy
     if args.len() > 0u64 && args[0] == "queue" { return transfer_queue.run(args)? };
     if args.len() > 0u64 && (args[0] == "preferences" || args[0] == "history" || args[0] == "trust-policy" || args[0] == "trust") {
         return run_settings(args)?
+    };
+    if args.len() == 1u64 && args[0] == "clear-recovery" {
+        let .Some(path) = (try std.os.env("ARTERY_RECOVERY_DIR")).ok() else {
+            return report_error("Set ARTERY_RECOVERY_DIR to the dedicated owner-only recovery directory.")
+        };
+        transfer.clear_recovery(path)?;
+        return 0u8
     };
     if args.len() == 1u64 && args[0] == "clear-diagnostics" {
         let .Some(path) = (try std.os.env("ARTERY_DIAGNOSTICS_DIR")).ok() else {
@@ -264,6 +284,7 @@ priv fn run_batch(args: Vec<str>) -> u8
     } else { args[3].clone() };
     let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?;
     defer { let _ = try std.sys.Signals.close(move watcher); };
+    let started = std.perf.now_ns();
     let outcome = if send {
         let paths: Vec<str> = Vec.new();
         let index = 6u64;
@@ -295,9 +316,14 @@ priv fn run_batch(args: Vec<str>) -> u8
         std.sys.Stdio.eprintln("Waiting for one authenticated batch.");
         let recovery = (try std.os.env("ARTERY_RECOVERY_DIR")).ok();
         let allow_retry = (try std.os.env("ARTERY_RECOVERY_RETRY")).ok() == .Some("1");
-        transfer.receive_batch(listener, directory, recovery, allow_retry, conflict, args[4], args[5], trusted, watcher)?
+        transfer.receive_batch(listener, directory, recovery, allow_retry, conflict, args[4], args[5], args[6], trusted, watcher)?
     };
     std.sys.Stdio.eprintln("Batch complete: ${outcome.completed} completed, ${outcome.skipped} skipped.");
+    if (try std.os.env("ARTERY_STATS")).ok() == .Some("1") {
+        let elapsed = std.num.max(1u64, std.perf.now_ns() - started);
+        let rate = (outcome.payload_bytes.to_f64() * 1000000000.0 / elapsed.to_f64()).to_u64();
+        std.sys.Stdio.eprintln("Session payload: ${outcome.payload_bytes} bytes, elapsed ${elapsed} ns, ${rate} B/s.");
+    };
     0u8
 }
 
@@ -324,7 +350,7 @@ pub fn main() -> u8 {
             transfer.Problem.Skipped => report_error("Transfer skipped because the destination exists."),
             std.sys.IoError { kind, .. } => report_error(io_error(kind)),
         };
-        if args.len() > 0u64 && args[0] != "clear-diagnostics" {
+        if args.len() > 0u64 && args[0] != "clear-diagnostics" && args[0] != "clear-recovery" {
             if (try std.os.env("ARTERY_DIAGNOSTICS_DIR")).ok() is .Some(path) {
                 let operation = match args[0] {
                     "send" | "send-batch" | "send-tree" | "send-recoverable" => "send",
@@ -403,10 +429,6 @@ priv fn run_settings(args: Vec<str>) -> u8
     let .Some(path) = (try std.os.env("ARTERY_CONFIG_DIR")).ok() else {
         return report_error("Set ARTERY_CONFIG_DIR to a dedicated owner-only configuration directory.")
     };
-    let policy_pin: Option<std.bytes.Bytes> = if args[0] == "trust-policy" {
-        if args.len() < 2u64 || args.len() > 3u64 { usage(); return 1u8 };
-        .Some(local_state.trust_record(args[1])?)
-    } else { .None };
     let directory = local_state.open(path)?;
     defer std.os.DirFd.close_quiet(move directory);
     if args[0] == "history" {
@@ -425,7 +447,9 @@ priv fn run_settings(args: Vec<str>) -> u8
     if args[0] == "trust" {
         return manage_trust(directory, args)?
     };
-    if policy_pin is .Some(trusted) {
+    if args[0] == "trust-policy" {
+        if args.len() < 2u64 || args.len() > 3u64 { usage(); return 1u8 };
+        let trusted = local_state.trust_from(directory, args[1])?;
         if platform_tls.Linux.validate_peer(trusted) != 1i32 {
             return report_error("A single valid peer certificate is required.")
         };

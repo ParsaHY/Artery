@@ -43,13 +43,13 @@ int32_t artery_directory_names(int32_t fd, uint8_t *output, size_t capacity) {
     return result;
 }
 
-int32_t artery_directory_lock_private(int32_t fd) {
+int32_t artery_directory_lock_private(int32_t fd, uint32_t exclusive) {
     struct stat info;
     if (fstat(fd, &info) != 0)
         return -errno;
     if (!S_ISDIR(info.st_mode) || info.st_uid != geteuid() || (info.st_mode & 077))
         return -EACCES;
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0)
+    if (exclusive && flock(fd, LOCK_EX | LOCK_NB) != 0)
         return -errno;
     return 0;
 }

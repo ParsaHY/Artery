@@ -188,10 +188,11 @@ saved prefix, and the receiver checks the complete file before publishing it.
 Use one private recovery directory per outstanding file. The record binds the
 file and destination to the authenticated peer. Completed records are retained
 so repeating the same operation can confirm publication without a duplicate.
-After confirming the result, use a new dedicated recovery directory for the
-next file. The receiver refuses to replace an unrelated existing destination
-during recovery. Directory transfers currently use the ordinary tree command
-and cannot resume.
+After confirming the result, run `clear-recovery` with the same
+`ARTERY_RECOVERY_DIR` or choose a new dedicated directory. Clearing recovery
+keeps the published file. Recovery supports rename and skip for destination
+collisions. Directory transfers currently use the ordinary tree command and
+cannot resume.
 
 Batch transfers accept IPv4 and IPv6 addresses. Pass a link-local IPv6
 address with its numeric interface index, for example `fe80::1234%2`.
@@ -234,3 +235,10 @@ example `artery queue send-batch ... --next receive-batch ...`.
 The queue runs one outgoing and one incoming transfer at a time. The
 incoming transfer uses the terminal for approval when required. Ctrl+C
 stops the active jobs and discards the in-memory queue.
+
+
+Set `ARTERY_STATS=1` to print local batch payload bytes, elapsed time and
+average throughput. Receivers also report the interval from per-file
+acceptance to the first payload bytes. Recovery reports newly transferred
+bytes from the successful attempt, with elapsed time including preparation
+and retries.
